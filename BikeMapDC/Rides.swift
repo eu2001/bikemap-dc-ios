@@ -677,11 +677,11 @@ struct RideRecordingView: View {
                 if recorder.state == .idle {
                     EmptyView()
                 } else if recorder.state == .paused {
-                    Text("PAUSADA").font(.caption.weight(.bold))
+                    Text(L("PAUSED", "EN PAUSA")).font(.caption.weight(.bold))
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(.yellow, in: Capsule())
                 } else {
-                    Label("GRAVANDO", systemImage: "record.circle").font(.caption.weight(.bold))
+                    Label(L("RECORDING", "GRABANDO"), systemImage: "record.circle").font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(.red, in: Capsule())

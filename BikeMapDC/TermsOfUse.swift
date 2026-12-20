@@ -210,7 +210,7 @@ struct SignupTermsNote: View {
                 Button(L("Terms of use", "Términos de uso")) { showTerms = true }
                     .buttonStyle(.borderless)
                     .foregroundStyle(.blue)
-                Text("e a").foregroundStyle(Color(.secondaryLabel))
+                Text(L("and the", "y la")).foregroundStyle(Color(.secondaryLabel))
                 Button(L("Privacy policy", "Política de privacidad")) { openURL(TermsOfUse.privacyPolicyURL) }
                     .buttonStyle(.borderless)
                     .foregroundStyle(.blue)
