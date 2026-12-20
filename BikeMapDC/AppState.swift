@@ -2,8 +2,52 @@ import Foundation
 import MapKit
 import Combine
 import Supabase
+import AuthenticationServices
 import UserNotifications
-import AVFoundation
+
+// MARK: - Disk-cache helpers
+// Snapshot of a fetched list, persisted to the Caches directory so the next
+// cold launch can render the map without waiting for the network.
+
+private struct CacheSnapshot<T: Codable>: Codable {
+    let timestamp: Date
+    let rows: [T]
+}
+
+private struct CachedInfraRow: Codable {
+    let name: String
+    let type: String
+    let coordinates: [[Double]]
+    let extensionKm: String?
+    let reason: String?
+    let status: String?
+    let forecast: String?
+    enum CodingKeys: String, CodingKey {
+        case name, type, coordinates
+        case extensionKm = "extension_km"
+        case reason, status, forecast
+    }
+}
+
+private let CacheTTL: TimeInterval = 24 * 60 * 60
+
+private func cacheURL(_ name: String) -> URL {
+    let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    return dir.appendingPathComponent(name)
+}
+
+private func loadCache<T: Codable>(_ name: String, _: T.Type) -> CacheSnapshot<T>? {
+    guard let data = try? Data(contentsOf: cacheURL(name)),
+          let snap = try? JSONDecoder().decode(CacheSnapshot<T>.self, from: data)
+    else { return nil }
+    return snap
+}
+
+private func saveCache<T: Codable>(_ name: String, _ rows: [T]) {
+    let snap = CacheSnapshot(timestamp: Date(), rows: rows)
+    guard let data = try? JSONEncoder().encode(snap) else { return }
+    try? data.write(to: cacheURL(name))
+}
 
 class AppState: ObservableObject {
 
@@ -27,52 +71,147 @@ class AppState: ObservableObject {
     @Published var bikes:          [BikeRow]          = []
     @Published var userPOIs:       [POI]              = []
     @Published var infraFeatures:  [BikeInfraFeature] = []
-    /// Count of POIs awaiting admin review. Drives the red-dot badge on the
-    /// avatar + the "Administrator Panel" row in My Profile.
-    @Published var pendingPOICount: Int = 0
 
-    /// Latest known user location (updated by BikeMapView). Used to gate
-    /// contributions to people physically in/near DC.
-    @Published var lastKnownUserLocation: CLLocationCoordinate2D?
+    // MARK: - Route planning (Phase 2)
 
-    /// Maximum distance from the Washington Monument where a user may add
-    /// new points or reports (5 miles).
-    static let contributionRadiusMeters: Double = 5 * 1609.34
-    static let dcCenter = CLLocationCoordinate2D(latitude: 38.8895, longitude: -77.0353)
+    /// Currently displayed bike route. Set by `fetchBikeRoute(...)`, cleared
+    /// by `clearBikeRoute()`. `BikeMapView` renders it as an MKPolyline
+    /// overlay on top of the infra features.
+    @Published var currentRoute: BikeRoute?
+    @Published var routeLoading: Bool = false
+    @Published var routeError: String?
+    /// Safe-route plan (options, warnings, parking) — see RoutePlanner.swift.
+    @Published var routePlan: RoutePlan?
+    /// Set when the signed-in account turns out to be banned (shown as an alert).
+    @Published var suspendedMessage: String?
+    @Published var selectedRouteIndex: Int = 0
+    @Published var showRouteSearch = false
+    /// Set when an admin_message notification is opened: Perfil shows "Mensagens da equipe BikeMap".
+    @Published var showTeamMessages = false
+    /// Unread messages from the BikeMap team (my_admin_unread).
+    @Published var teamUnread = 0
 
-    /// True if the user is currently within `contributionRadiusMeters` of
-    /// DC. Returns false if we don't have a location fix yet — that's safer
-    /// than silently allowing remote submissions.
-    var userIsInContributionArea: Bool {
-        guard let loc = lastKnownUserLocation else { return false }
-        let from = CLLocation(latitude: loc.latitude, longitude: loc.longitude)
-        let dc = CLLocation(latitude: AppState.dcCenter.latitude,
-                            longitude: AppState.dcCenter.longitude)
-        return from.distance(from: dc) <= AppState.contributionRadiusMeters
+    /// Ask the `bike-route` edge function for a bike-optimized route from
+    /// `from` to `to`. Sets `currentRoute` on success and returns the route.
+    /// Returns nil on any failure (and sets `routeError`).
+    @MainActor
+    func fetchBikeRoute(from: CLLocationCoordinate2D,
+                        to: CLLocationCoordinate2D,
+                        profile: String = "cycling-regular") async -> BikeRoute? {
+        routeError = nil
+        // Too far from Greater São Paulo: don't route over highways.
+        if DCBounds.kmOutsideCity(from) > DCBounds.maxRouteKmOutside
+            || DCBounds.kmOutsideCity(to) > DCBounds.maxRouteKmOutside {
+            self.currentRoute = nil
+            self.routeError = DCBounds.routeTooFarMessage
+            return nil
+        }
+        routeLoading = true
+        defer { routeLoading = false }
+        struct Body: Encodable {
+            let from_lat: Double, from_lng: Double
+            let to_lat: Double,   to_lng: Double
+            let profile: String
+        }
+        do {
+            let resp: BikeRouteResponse = try await supabase.functions.invoke(
+                "bike-route",
+                options: .init(body: Body(
+                    from_lat: from.latitude, from_lng: from.longitude,
+                    to_lat: to.latitude,     to_lng: to.longitude,
+                    profile: profile))
+            )
+            // Convert [[lng, lat], ...] → [CLLocationCoordinate2D].
+            let coords = resp.coordinates.compactMap { pair -> CLLocationCoordinate2D? in
+                guard pair.count == 2 else { return nil }
+                return CLLocationCoordinate2D(latitude: pair[1], longitude: pair[0])
+            }
+            let route = BikeRoute(
+                coordinates: coords,
+                distanceMeters: resp.distance_m,
+                durationSeconds: resp.duration_s,
+                profile: resp.profile
+            )
+            self.currentRoute = route
+            return route
+        } catch {
+            print("fetchBikeRoute error: \(error)")
+            self.routeError = L("Couldn't calculate the route. Try again.", "No se pudo calcular la ruta. Inténtalo de nuevo.")
+            return nil
+        }
     }
+
+    @MainActor
+    func clearBikeRoute() {
+        currentRoute = nil
+        routeError = nil
+    }
+
+    // MARK: - Favorites (sql/21_poi_favorites.sql)
+
+    /// Ids of the places the signed-in person marked as favorite.
+    @Published var favoriteIds: Set<String> = []
+    /// Map filter: show only favorite places.
+    @Published var onlyFavorites = false
+
+    // MARK: - Problemas na ciclovia (sql/22_community_features.sql, RoadIssues.swift)
+
+    /// Active road problems (buraco, obra…) shown as small markers on the map.
+    @Published var roadIssues: [RoadIssue] = []
+    /// Road problem whose sheet is open (tap on a marker).
+    @Published var selectedRoadIssue: RoadIssue?
+    /// True while the "Avisar problema na ciclovia" pick-on-map flow is running.
+    @Published var pendingRoadIssue = false
+
 
     // MARK: - Layer visibility
 
+    /// Place tapped on the crash map (RiskMaps.swift).
+    @Published var riskSpot: RiskSpot?
+    /// Turns a layer on or off. Only one risk map at a time.
+    func setLayer(_ key: String, _ on: Bool) {
+        let risks = RiskKind.shown.map(\.layerKey) + [theftRiskLayerKey]
+        if on, risks.contains(key) { risks.forEach { layerVisibility[$0] = $0 == key } } else { layerVisibility[key] = on }
+    }
+
     @Published var layerVisibility: [String: Bool] = {
         var v: [String: Bool] = [:]
-        // All categories on by default EXCEPT unpaved trail and mountain bike trail.
-        let defaultOnInfra: Set<InfraType> = [
-            .protected_lane, .bike_lane, .contraflow_lane, .bus_bike_lane,
-            .shared_lane, .signed_route, .off_street_trail,
-        ]
+        let defaultOnInfra: Set<InfraType> = Set(InfraType.allCases).subtracting([.signed_route, .mountain_bike_trail])
         InfraType.allCases.forEach { v[$0.rawValue] = defaultOnInfra.contains($0) }
-        let defaultOnPOI: Set<POIType> = [.capital_bikeshare, .secure_parking, .fixit_stand]
+        // All point layers start on. The map only draws the points around the
+        // area on screen (BikeMapView.syncPOIs), so this stays light.
+        // Accident layers start off (too much on the map at once).
+        let defaultOnPOI = Set(POIType.allCases).subtracting([.acidente_ferido, .acidente_morte])
         POIType.allCases.forEach { v[$0.rawValue] = defaultOnPOI.contains($0) }
         return v
     }()
 
+    /// Adding places and reports: only from in or near DC. Shows why when it isn't.
+    func canContributeHere() -> Bool {
+        guard let here = LastKnownLocation.coordinate, DCBounds.kmOutsideCity(here) <= DCBounds.maxRouteKmOutside else {
+            showToast(DCBounds.contributeTooFarMessage)
+            return false
+        }
+        return true
+    }
+
     // MARK: - UI state
 
-    /// True when the user chose "Browse the map without an account" on the
-    /// welcome screen. Required by Apple guideline 5.1.1(v) — non-account
-    /// features (just viewing the map) must be available without sign-in.
-    /// Cleared automatically when a sign-in / sign-up succeeds.
+    /// True quando o usuário escolheu "Continuar como visitante" na tela de
+    /// boas-vindas. Necessário pela diretriz Apple 5.1.1(v) — funcionalidades
+    /// que não dependem de conta (só ver o mapa) precisam estar acessíveis
+    /// sem login. Limpado automaticamente quando o login/cadastro dá certo.
     @Published var guestAccess       = false
+    /// Bottom tab (MainTabView) and the full-screen ride recorder.
+    /// Theft risk of a place or ZIP code (TheftRisk.swift).
+    @Published var theftSpot: TheftSpot?
+    @Published var selectedTab: MainTab = .map
+    @Published var showRideRecorder  = false
+    /// Set by a group-ride notification: Amigos opens Grupos de pedal.
+    @Published var showGroupRides    = false
+    /// Contagem de POIs aguardando moderação. Alimenta o badge vermelho
+    /// no avatar e a linha "Painel do Administrador" do Meu Perfil.
+    @Published var pendingPOICount: Int = 0
     @Published var showSidebar       = false
     @Published var showLegend        = false
     @Published var showRanking       = false
@@ -84,12 +223,14 @@ class AppState: ObservableObject {
     @Published var pendingAddCoordinate: CLLocationCoordinate2D?
     @Published var pendingPOIType: POIType?
     @Published var shouldCenterOnUser    = false
-    /// One-shot map recenter target. BikeMapView observes and clears it.
+    /// When set, BikeMapView pans + zooms to this coordinate then clears it.
     @Published var centerOnCoordinate: CLLocationCoordinate2D? = nil
     @Published var notificationTargetPOI: POI? = nil
 
+    /// Unread community-alert notifications for the current user. Surfaced
+    /// as a small banner in the map UI; the user taps one to open its POI.
     struct UnreadAlert: Identifiable {
-        let id: UUID
+        let id: UUID            // notifications row id
         let poiId: String
         let title: String
         let body: String
@@ -98,21 +239,8 @@ class AppState: ObservableObject {
     }
     @Published var unreadAlerts: [UnreadAlert] = []
 
-    /// One-shot in-app banner shown when an admin approves a recent furto POI
-    /// while this user has the app open. Tapping it opens the POI; otherwise
-    /// it auto-dismisses after ~5 seconds. The crow-caw sound plays once on
-    /// arrival so the alert is hard to miss even on silent ringer.
-    struct FurtoBanner: Identifiable, Equatable {
-        let id = UUID()
-        let poiId: String
-        let title: String
-        let body: String
-        let lat: Double
-        let lng: Double
-    }
-    @Published var furtoBanner: FurtoBanner? = nil
-    private var furtoSoundPlayer: AVAudioPlayer?
-
+    /// All recent notifications for the signed-in user (approved POIs, furto
+    /// alerts, etc.). Surfaced in the profile screen.
     struct NotificationEntry: Identifiable, Decodable {
         let id: UUID
         let type: String
@@ -121,10 +249,69 @@ class AppState: ObservableObject {
         let body: String?
         let lat: Double?
         let lng: Double?
-        let read_at: Date?
+        var read_at: Date?
         let created_at: Date
+        var ref_id: String? = nil
     }
     @Published var notifications: [NotificationEntry] = []
+
+    /// Number shown on the profile photo and on the Perfil tab.
+    var unreadNotifications: Int { notifications.filter { $0.read_at == nil }.count }
+    /// Unread when the list was last opened: they keep the blue dot.
+    @Published var justReadNotifications: Set<UUID> = []
+    /// The saved session is still being checked: keeps the splash on screen so
+    /// a signed-in user never sees the login page flash by.
+    @Published var restoringSession = true
+    /// Meu Perfil: false = Perfil, true = Notificações.
+    @Published var profileShowsNotifications = false
+    /// Friend requests waiting for my answer (Amigos tab).
+    @Published var pendingFriends: [FriendRow] = []
+    /// Set by a friend notification: Amigos opens the Amigos segment.
+    @Published var showFriendsList = false
+
+    /// The person opened the notifications list: clears the number.
+    @MainActor
+    func markNotificationsRead() async {
+        guard let userId = currentUserId else { return }
+        let unread = notifications.filter { $0.read_at == nil }.map(\.id)
+        guard !unread.isEmpty else { return }
+        justReadNotifications = Set(unread)
+        for i in notifications.indices where notifications[i].read_at == nil {
+            notifications[i].read_at = Date()
+        }
+        _ = try? await supabase
+            .from("notifications")
+            .update(["read_at": ISO8601DateFormatter().string(from: Date())])
+            .eq("user_id", value: userId)
+            .is("read_at", value: nil)
+            .execute()
+    }
+
+    /// Reloads the notifications and the friend requests.
+    func refreshSocial() async {
+        guard currentUserId != nil else { return }
+        await fetchNotifications()
+        if let rows = try? await FriendAPI.friends() {
+            await MainActor.run { self.pendingFriends = rows.filter { $0.relation == "received" } }
+        }
+    }
+
+    /// Community activity feed shown on the Notifications tab of Meu Perfil.
+    /// = 5 most recent approved POIs (non-furto) + every furto from the
+    /// past 30 days. Populated by `fetchRecentActivity()`.
+    struct ActivityEntry: Identifiable {
+        let id: String
+        let kind: Kind
+        let typeRaw: String
+        let title: String
+        let authorUsername: String?
+        let lat: Double?
+        let lng: Double?
+        let when: Date
+        let poi: POI?
+        enum Kind { case approved, furtoAlert }
+    }
+    @Published var recentActivity: [ActivityEntry] = []
     @Published var zoomDelta: Double     = 0   // +1 = zoom in, -1 = zoom out
 
     // MARK: - Toast
@@ -140,99 +327,43 @@ class AppState: ObservableObject {
 
     init() {
         Task { await restoreSession() }
-        startFurtoListener()
+        // No live "bike desaparecida" toast any more (like SJC): theft reports
+        // are simple reports reviewed by an admin.
     }
 
     deinit { realtimeTask?.cancel() }
 
     private func startFurtoListener() {
+        // Fires the in-app toast only when an admin approves a community alert
+        // (UPDATE pending → approved). The original INSERT-based listener fired
+        // on submission, before admin review — wrong for the approval flow.
         realtimeTask = Task {
             let channel = supabase.channel("furto-alerts")
-            let changes = channel.postgresChange(AnyAction.self, schema: "public", table: "pois")
+            // Shared database: only listen to SP's points.
+            let changes = channel.postgresChange(AnyAction.self, schema: "public", table: "pois",
+                                                 filter: .eq("city", value: appCity))
             await channel.subscribe()
             for await change in changes {
-                switch change {
-                case .insert(let action):
-                    let record = action.record
-                    guard let type = record["type"]?.stringValue, type == "furto",
-                          let authorId = record["author_id"]?.stringValue else { continue }
-                    // Don't notify the user who just reported it
-                    await MainActor.run {
-                        if authorId != self.currentUserId?.uuidString {
-                            self.showToast(String(localized: "🔓 New bike theft reported in the area! Stay alert."))
-                        }
+                guard case .update(let action) = change else { continue }
+                let new = action.record
+                guard let type      = new["type"]?.stringValue, type == "furto",
+                      let newStatus = new["status"]?.stringValue, newStatus == "approved",
+                      let authorId  = new["author_id"]?.stringValue else { continue }
+                // Guard against double-fires when an already-approved row is updated
+                // for unrelated reasons (e.g. admin edits the title later).
+                if let oldStatus = action.oldRecord["status"]?.stringValue,
+                   oldStatus == "approved" { continue }
+                await MainActor.run {
+                    if authorId != self.currentUserId?.uuidString {
+                        self.showToast(L("🔓 New missing bike reported in the area.", "🔓 Nueva bici desaparecida reportada en la zona."))
+                        // Audio cue matching the APNs lockscreen banner sound
+                        // (crow_caw.caf). APNs already plays the sound on
+                        // banners; this covers the foreground case where iOS
+                        // suppresses banner audio if the app is active.
+                        LaunchSound.playAlert()
                     }
-
-                case .update(let action):
-                    // Admin just approved a furto: status flipped pending→approved.
-                    // Show the in-app banner + crow-caw sound for everyone except
-                    // the author and (optionally) the approving admin themselves.
-                    let new = action.record
-                    let old = action.oldRecord
-                    guard let type = new["type"]?.stringValue, type == "furto",
-                          let newStatus = new["status"]?.stringValue, newStatus == "approved",
-                          let oldStatus = old["status"]?.stringValue, oldStatus != "approved" else { continue }
-
-                    let poiId   = new["id"]?.stringValue ?? ""
-                    let authorId = new["author_id"]?.stringValue
-                    let title   = new["title"]?.stringValue ?? String(localized: "🚨 Stolen bike reported nearby")
-                    let descRaw = new["description"]?.stringValue ?? ""
-                    // Strip the "🖼️ <url>" line so it doesn't show as a raw link in the banner.
-                    let body    = descRaw.replacingOccurrences(
-                        of: "🖼️\\s*https?://\\S+", with: "", options: .regularExpression
-                    ).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let lat = Double(new["lat"]?.stringValue ?? "") ?? 0
-                    let lng = Double(new["lng"]?.stringValue ?? "") ?? 0
-
-                    // Only enforce the 24-h window if incident_at is present.
-                    var isRecent = true
-                    if let incStr = new["incident_at"]?.stringValue,
-                       let incidentAt = ISO8601DateFormatter().date(from: incStr) {
-                        isRecent = Date().timeIntervalSince(incidentAt) <= 24 * 60 * 60
-                    }
-
-                    await MainActor.run {
-                        guard isRecent else { return }
-                        if authorId == self.currentUserId?.uuidString { return }
-                        let banner = FurtoBanner(poiId: poiId, title: title,
-                                                 body: body.isEmpty ? title : body,
-                                                 lat: lat, lng: lng)
-                        self.furtoBanner = banner
-                        self.playFurtoSound()
-                    }
-
-                default:
-                    continue
                 }
             }
-        }
-    }
-
-    /// Plays the 2-second crow caw bundled at the app root. Mixes with other
-    /// audio (music, podcasts) and ducks them briefly so the alert is audible
-    /// without stopping playback.
-    func playFurtoSound() {
-        guard let url = Bundle.main.url(forResource: "crow_caw", withExtension: "caf") else {
-            print("playFurtoSound: crow_caw.caf not found in bundle")
-            return
-        }
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default,
-                                                             options: [.mixWithOthers, .duckOthers])
-            try AVAudioSession.sharedInstance().setActive(true)
-            let p = try AVAudioPlayer(contentsOf: url)
-            p.volume = 1.0
-            p.prepareToPlay()
-            p.play()
-            furtoSoundPlayer = p
-            DispatchQueue.main.asyncAfter(deadline: .now() + p.duration + 0.2) { [weak self] in
-                self?.furtoSoundPlayer = nil
-                try? AVAudioSession.sharedInstance().setActive(
-                    false, options: [.notifyOthersOnDeactivation]
-                )
-            }
-        } catch {
-            print("playFurtoSound error: \(error)")
         }
     }
 
@@ -246,15 +377,15 @@ class AppState: ObservableObject {
             }
             await fetchProfile(userId: session.user.id)
             await MainActor.run { self.requestPushPermission() }
+            await openLatestUnreadFurtoIfAny()
         } catch {
             // No active session — show welcome screen
         }
+        await MainActor.run { self.restoringSession = false }
         // Always load POIs — the table is publicly readable
         await fetchPOIs()
         // If this user is an admin, prime the pending-count badge.
         await refreshPendingCount()
-        // After POIs are loaded, surface any unread theft alert.
-        await openLatestUnreadFurtoIfAny()
     }
 
     // MARK: - Auth
@@ -268,7 +399,7 @@ class AppState: ObservableObject {
             let error: String?
         }
 
-        let url = URL(string: "https://hobulqkujiczaakaucwz.supabase.co/functions/v1/register-user")!
+        let url = URL(string: "https://dcxnctllnmhxferekyfg.supabase.co/functions/v1/register-user")!
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -277,12 +408,12 @@ class AppState: ObservableObject {
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let httpResp = resp as? HTTPURLResponse, httpResp.statusCode != 201 {
             let body = try JSONDecoder().decode(RegisterResponse.self, from: data)
-            throw AppError.message(body.error ?? String(localized: "Could not create account."))
+            throw AppError.message(body.error ?? L("Error creating account.", "Error al crear la cuenta."))
         }
 
         // Now sign in
         try await signIn(email: email, password: password)
-        await MainActor.run { showToast(String(localized: "🎉 Account created! Welcome, \(username)!")) }
+        await MainActor.run { showToast(L("🎉 Account created! Welcome, \(username)!", "🎉 ¡Cuenta creada! ¡Bienvenido(a), \(username)!")) }
     }
 
     func signIn(email: String, password: String) async throws {
@@ -297,7 +428,154 @@ class AppState: ObservableObject {
         await openLatestUnreadFurtoIfAny()
     }
 
+    /// Uploads JPEG bytes to `profile-photos/<user_id>/<timestamp>.jpg`,
+    /// updates the `avatar_url` column, and returns the public URL. Returns
+    /// nil on any error.
+    func uploadAvatarPhoto(_ data: Data) async -> String? {
+        guard let userId = currentUserId else { return nil }
+        // Lowercase: the storage rule compares the folder with auth.uid(), which is lowercase.
+        let fileName = "\(userId.uuidString.lowercased())/\(Int(Date().timeIntervalSince1970)).jpg"
+        do {
+            _ = try await supabase.storage
+                .from("profile-photos")
+                .upload(fileName,
+                        data: data,
+                        options: FileOptions(cacheControl: "3600",
+                                             contentType: "image/jpeg",
+                                             upsert: true))
+            let url = try supabase.storage
+                .from("profile-photos")
+                .getPublicURL(path: fileName)
+            // Persist on the row and locally.
+            try await supabase.from("profiles")
+                .update(["avatar_url": url.absoluteString])
+                .eq("id", value: userId)
+                .execute()
+            let oldUrl = currentProfile?.avatarUrl
+            await MainActor.run { self.currentProfile?.avatarUrl = url.absoluteString }
+            // Delete the photo this one replaces so old pictures don't pile up.
+            if let oldUrl, let range = oldUrl.range(of: "/profile-photos/") {
+                let oldKey = String(oldUrl[range.upperBound...]).components(separatedBy: "?")[0]
+                if oldKey != fileName {
+                    _ = try? await supabase.storage.from("profile-photos").remove(paths: [oldKey])
+                }
+            }
+            return url.absoluteString
+        } catch {
+            print("uploadAvatarPhoto error: \(error)")
+            return nil
+        }
+    }
+
+    /// Clears the uploaded photo (sets DB column to null and best-effort
+    /// deletes the storage object). Asset avatar becomes visible again.
+    func clearAvatarPhoto() async {
+        guard let userId = currentUserId else { return }
+        let oldUrl = currentProfile?.avatarUrl
+        do {
+            // Sends {"avatar_url": null}. (A plain struct with a nil field would
+            // send {} and leave the old photo in place.)
+            struct Patch: Encodable {
+                enum CodingKeys: String, CodingKey { case avatar_url }
+                func encode(to encoder: Encoder) throws {
+                    var c = encoder.container(keyedBy: CodingKeys.self)
+                    try c.encodeNil(forKey: .avatar_url)
+                }
+            }
+            try await supabase.from("profiles")
+                .update(Patch())
+                .eq("id", value: userId)
+                .execute()
+            await MainActor.run { self.currentProfile?.avatarUrl = nil }
+        } catch {
+            print("clearAvatarPhoto: DB update failed: \(error)")
+            return
+        }
+        // Best-effort delete of the storage object so we don't accumulate
+        // orphaned files. A failed delete doesn't roll back the column.
+        if let oldUrl,
+           let range = oldUrl.range(of: "/profile-photos/") {
+            let key = String(oldUrl[range.upperBound...])
+            do {
+                _ = try await supabase.storage.from("profile-photos").remove(paths: [key])
+            } catch {
+                print("clearAvatarPhoto: storage delete failed (non-fatal): \(error)")
+            }
+        }
+    }
+
+    // MARK: - Google / Apple sign-in (same as SJC)
+    //
+    // No e-mail or password typed: the account saved on the phone is used.
+    // A first-time user gets a profile from the database trigger with a free
+    // username and needs_setup = true; ContentView then shows ProfileSetupView
+    // (completeSetup) to choose the username and set the city to SP.
+
+    /// Apple: the token comes from SignInWithAppleButton (see WelcomeView).
+    func signInWithApple(idToken: String, rawNonce: String) async throws {
+        let session = try await supabase.auth.signInWithIdToken(
+            credentials: OpenIDConnectCredentials(provider: .apple, idToken: idToken, nonce: rawNonce)
+        )
+        await afterSignIn(userId: session.user.id)
+    }
+
+    /// Google: opens Google's account picker in a secure browser sheet.
+    /// Returns false when the user closed it.
+    func signInWithGoogle() async throws -> Bool {
+        do {
+            let session = try await supabase.auth.signInWithOAuth(
+                provider: .google,
+                redirectTo: oauthRedirectURL
+            ) { webSession in
+                webSession.prefersEphemeralWebBrowserSession = false
+            }
+            await afterSignIn(userId: session.user.id)
+            return true
+        } catch let e as ASWebAuthenticationSessionError where e.code == .canceledLogin {
+            return false
+        }
+    }
+
+    private func afterSignIn(userId: UUID) async {
+        await MainActor.run {
+            self.currentUserId = userId
+            self.guestAccess = false
+        }
+        await fetchProfile(userId: userId)
+        await fetchPOIs()
+        await MainActor.run { self.requestPushPermission() }
+        await openLatestUnreadFurtoIfAny()
+    }
+
+    /// One-time setup for Google/Apple accounts: saves the username and sets
+    /// the account's city to SP.
+    func completeSetup(username: String) async throws {
+        guard let uid = currentUserId else { return }
+        struct Patch: Encodable {
+            let username: String
+            let city: String
+            let needs_setup: Bool
+        }
+        do {
+            try await supabase.from("profiles")
+                .update(Patch(username: username, city: appCity, needs_setup: false))
+                .eq("id", value: uid)
+                .execute()
+        } catch let e as PostgrestError where e.code == "23505" {
+            throw AppError.message(L("Username already taken.", "Nombre de usuario ya en uso."))
+        }
+        await MainActor.run {
+            self.currentProfile?.username = username
+            self.currentProfile?.needsSetup = false
+            self.currentUserName = username
+            showToast(L("🎉 Welcome, \(username)!", "🎉 ¡Bienvenido(a), \(username)!"))
+        }
+    }
+
     func logout() {
+        // Cancel the background poll so a signed-out device doesn't keep
+        // hitting Supabase for the previous user.
+        BackgroundPoll.cancel()
         Task {
             try? await supabase.auth.signOut()
             await MainActor.run {
@@ -309,7 +587,12 @@ class AppState: ObservableObject {
                 self.bikes         = []
                 self.userPOIs      = []
                 self.selectedBikeId = nil
-                showToast(String(localized: "You've been signed out. 👋"))
+                self.favoriteIds   = []
+                self.onlyFavorites = false
+                self.notifications = []
+                self.justReadNotifications = []
+                self.pendingFriends = []
+                showToast(L("You signed out. 👋", "Cerraste sesión. 👋"))
             }
         }
     }
@@ -326,7 +609,7 @@ class AppState: ObservableObject {
     /// creation must offer in-app account deletion.
     func deleteAccount() async throws {
         guard currentUserId != nil else {
-            throw AppError.message(String(localized: "You are not signed in."))
+            throw AppError.message(L("You're not signed in.", "No has iniciado sesión."))
         }
         // The Supabase Swift SDK automatically attaches the current
         // session's JWT in the Authorization header, which the edge
@@ -347,7 +630,7 @@ class AppState: ObservableObject {
             self.bikes         = []
             self.userPOIs      = []
             self.selectedBikeId = nil
-            showToast(String(localized: "Account deleted. We'll miss you. 🚴"))
+            showToast(L("Account deleted. We'll miss you. 🚴", "Cuenta eliminada. Te vamos a extrañar. 🚴"))
         }
     }
 
@@ -364,17 +647,25 @@ class AppState: ObservableObject {
                 .value
 
             guard let profile = rows.first else {
+                // No profile row for this auth user — admin must have deleted
+                // them. Force logout so they go back to the welcome screen
+                // (and can't access blocked-but-cached state).
                 print("fetchProfile: profile row missing — forcing logout")
                 await MainActor.run {
-                    showToast(String(localized: "Your account was removed by the administrator."))
+                    showToast(L("Your account was removed by an admin.", "Tu cuenta fue eliminada por el administrador."))
                     logout()
                 }
                 return
             }
             if profile.isBlocked {
+                // Admin blocked this user. Force logout so they can't keep
+                // adding pois (the RLS policy would reject anyway, but the
+                // UI shouldn't pretend everything is fine).
                 print("fetchProfile: profile is_blocked = true — forcing logout")
                 await MainActor.run {
-                    showToast(String(localized: "Your account was blocked by the administrator."))
+                    var msg = L("Your account was suspended for violating community rules.", "Tu cuenta fue suspendida por violar las reglas de la comunidad.")
+                    if let r = profile.blockedReason, !r.isEmpty { msg += L("\n\nReason: \(r)", "\n\nMotivo: \(r)") }
+                    suspendedMessage = msg
                     logout()
                 }
                 return
@@ -383,6 +674,7 @@ class AppState: ObservableObject {
                 self.currentProfile = profile
                 self.currentUserName = profile.username
             }
+            await loadFavorites()
         } catch {
             print("fetchProfile error: \(error)")
         }
@@ -405,6 +697,10 @@ class AppState: ObservableObject {
     }
 
     func resetPassword(email: String) async throws {
+        // Depende do "Site URL" configurado no painel do Supabase
+        // (Authentication → URL Configuration). Apple-style flow: o usuário
+        // clica no link do e-mail, Supabase mostra um formulário pra digitar
+        // a nova senha, depois redireciona pro Site URL.
         try await supabase.auth.resetPasswordForEmail(email)
     }
 
@@ -415,9 +711,18 @@ class AppState: ObservableObject {
     // MARK: - POIs
 
     func fetchPOIs() async {
-        // PostgREST caps each request at 1000 rows. With 5k+ imported POIs we
-        // need to page through everything so layers like Metro / Commuter Rail
-        // don't fall off the end of the first page.
+        // 1. Show cached data instantly if available (snappy cold-launch).
+        //    Then *always* fetch fresh in step 2 so points added by other
+        //    clients (Android, other iPhones) show up without waiting for
+        //    the 24h TTL to roll over. Cache TTL is now just a hint for
+        //    "how stale data could be if the network is down".
+        if let cached = loadCache("pois_cache.json", POIRow.self) {
+            await MainActor.run { self.pois = cached.rows.map(\.asPOI) }
+            let age = Date().timeIntervalSince(cached.timestamp)
+            print("fetchPOIs cache hit (\(cached.rows.count) rows, age \(Int(age))s) — revalidating")
+        }
+
+        // 2. Always paginate from Supabase to pick up new community points.
         let pageSize = 1000
         var all: [POIRow] = []
         var offset = 0
@@ -427,29 +732,29 @@ class AppState: ObservableObject {
                     .from("pois")
                     .select()
                     .eq("status", value: "approved")
-                    .order("id")
+                    .order("id", ascending: true)
                     .range(from: offset, to: offset + pageSize - 1)
                     .execute()
                     .value
+                if page.isEmpty { break }
                 all.append(contentsOf: page)
                 if page.count < pageSize { break }
                 offset += pageSize
-                if offset > 50_000 { break } // safety
             }
-            await MainActor.run {
-                self.pois = all.map(\.asPOI)
-            }
+            await MainActor.run { self.pois = all.map(\.asPOI) }
+            saveCache("pois_cache.json", all)
+            print("fetchPOIs refreshed \(all.count) rows from network")
         } catch {
             print("fetchPOIs error: \(error)")
-            await MainActor.run {
-                if self.pois.isEmpty { self.pois = MapData.initialPOIs }
-            }
+            // Cache (if any) was already shown in step 1; nothing else to do.
         }
+        // Road problems load together with the points.
+        await fetchRoadIssues()
     }
 
     func addPOI(type: POIType, coordinate: CLLocationCoordinate2D,
                 title: String, description: String,
-                incidentAt: Date? = nil) {
+                incidentAt: Date? = nil, photo: Data? = nil) {
         guard let userId = currentUserId,
               let userName = currentUserName else { return }
 
@@ -474,8 +779,9 @@ class AppState: ObservableObject {
                         case incidentAt = "incident_at"
                     }
                 }
-                // All user submissions start as "pending" — admin must approve before appearing on map
-                let status = "pending"
+                // Points go live right away (like SJC). Stolen-bike reports
+                // still wait for an admin.
+                let status = type == .furto ? "pending" : "approved"
                 let incidentAtISO = incidentAt.map { ISO8601DateFormatter().string(from: $0) }
                 try await supabase.from("pois").insert(
                     InsertRow(id: id, type: type.rawValue, title: title,
@@ -485,41 +791,40 @@ class AppState: ObservableObject {
                               incidentAt: incidentAtISO)
                 ).execute()
 
+                // The photo goes into poi_photos once the point exists.
+                var photoFailed = false
+                if let photo, type.allowsPhotos {
+                    do { _ = try await addPOIPhoto(poiId: id, data: photo) }
+                    catch { photoFailed = true; print("addPOI photo: \(error)") }
+                }
+                let photoLost = photoFailed
+
+                await fetchPOIs()
                 await MainActor.run {
-                    showToast(String(localized: "✅ Point submitted! It will be reviewed by an admin before appearing on the map."))
+                    showToast(photoLost
+                              ? L("⚠️ Submitted, but the photo wasn't. Check your connection.", "⚠️ Enviado, pero la foto no. Revisa tu conexión.")
+                              : type == .furto
+                              ? L("✅ Report sent. It will show on the map once an admin approves it.", "✅ Reporte enviado. Aparecerá en el mapa cuando un admin lo apruebe.")
+                              : L("✅ Place published on the map! Thanks for contributing.", "✅ ¡Lugar publicado en el mapa! Gracias por contribuir."))
                 }
 
-                // Always notify admins about new submissions awaiting review.
-                try? await supabase.functions.invoke(
-                    "notify-admins-new-poi",
-                    options: .init(body: [
-                        "poi_id":      id,
-                        "type":        type.rawValue,
-                        "title":       title,
-                        "description": description,
-                        "lat":         String(coordinate.latitude),
-                        "lng":         String(coordinate.longitude),
-                        "author":      userName
-                    ])
-                )
-
-                // Furto reports also fan out to the community-wide channel.
+                // Notify admin immediately if this is a furto report
                 if type == .furto {
                     try? await supabase.functions.invoke(
                         "notify-admin-furto",
                         options: .init(body: [
-                            "poi_id":      id,
-                            "title":       title,
-                            "description": description,
-                            "lat":         String(coordinate.latitude),
-                            "lng":         String(coordinate.longitude),
-                            "author":      userName
+                            "poi_id":          id,
+                            "title":           title,
+                            "description":     description,
+                            "lat":             String(coordinate.latitude),
+                            "lng":             String(coordinate.longitude),
+                            "author":          userName
                         ])
                     )
                 }
             } catch {
                 await MainActor.run {
-                    showToast("❌ Erro ao salvar ponto. Tente novamente.")
+                    showToast(L("❌ Error saving the point. Try again.", "❌ Error al guardar el punto. Inténtalo de nuevo."))
                 }
             }
         }
@@ -530,31 +835,16 @@ class AppState: ObservableObject {
     func fetchUserPOIs() async {
         guard let userId = currentUserId else { return }
         do {
-            // Only approved contributions count for the profile screen —
-            // rejected submissions shouldn't pad the list.
             let rows: [POIRow] = try await supabase
                 .from("pois")
                 .select()
                 .eq("author_id", value: userId)
-                .eq("status", value: "approved")
                 .order("created_at", ascending: false)
                 .execute()
                 .value
             await MainActor.run { self.userPOIs = rows.map(\.asPOI) }
         } catch {
             print("fetchUserPOIs error: \(error)")
-        }
-    }
-
-    /// Admin-only: permanently delete a POI from the map.
-    func adminDeletePOI(_ poi: POI) async throws {
-        guard isAdmin else { return }
-        try await supabase.from("pois").delete().eq("id", value: poi.id).execute()
-        await MainActor.run {
-            pois.removeAll { $0.id == poi.id }
-            userPOIs.removeAll { $0.id == poi.id }
-            if selectedPOI?.id == poi.id { selectedPOI = nil }
-            showToast(String(localized: "🗑️ Point deleted from the map."))
         }
     }
 
@@ -577,8 +867,7 @@ class AppState: ObservableObject {
     }
 
     func addBike(nickname: String, brand: String, color: String, aro: String,
-                 serialNumber: String, details: String, bikeType: String,
-                 imageData: Data?) async throws {
+                 serialNumber: String, details: String, imageData: Data?) async throws {
         guard let userId = currentUserId else { return }
 
         var imageUrl: String? = nil
@@ -586,15 +875,14 @@ class AppState: ObservableObject {
 
         struct InsertBike: Encodable {
             let user_id: UUID
-            let nickname, brand, color, aro, serial_number, details, bike_type: String
+            let nickname, brand, color, aro, serial_number, details: String
             let image_url: String?
         }
         let inserted: BikeRow = try await supabase
             .from("bikes")
             .insert(InsertBike(user_id: userId, nickname: nickname, brand: brand,
                                color: color, aro: aro, serial_number: serialNumber,
-                               details: details, bike_type: bikeType,
-                               image_url: imageUrl))
+                               details: details, image_url: imageUrl))
             .select()
             .single()
             .execute()
@@ -607,7 +895,7 @@ class AppState: ObservableObject {
         if let imageData { imageUrl = await uploadBikePhoto(imageData) }
 
         struct UpdateBike: Encodable {
-            let nickname, brand, color, aro, serial_number, details, bike_type: String
+            let nickname, brand, color, aro, serial_number, details: String
             let image_url: String?
         }
         let updated: BikeRow = try await supabase
@@ -615,8 +903,7 @@ class AppState: ObservableObject {
             .update(UpdateBike(nickname: bike.nickname, brand: bike.brand,
                                color: bike.color, aro: bike.aro,
                                serial_number: bike.serialNumber,
-                               details: bike.details, bike_type: bike.bikeType,
-                               image_url: imageUrl))
+                               details: bike.details, image_url: imageUrl))
             .eq("id", value: bike.id)
             .select()
             .single()
@@ -651,13 +938,13 @@ class AppState: ObservableObject {
     // MARK: - Photo Upload
 
     func uploadFurtoPhoto(_ data: Data) async -> String? {
-        let fileName = "furto_\(Int(Date().timeIntervalSince1970)).jpg"
+        let fileName = "alert_\(Int(Date().timeIntervalSince1970)).jpg"
         do {
             try await supabase.storage
-                .from("furto-photos")
+                .from("community-alert-photos")
                 .upload(fileName, data: data, options: .init(contentType: "image/jpeg", upsert: false))
             let url = try supabase.storage
-                .from("furto-photos")
+                .from("community-alert-photos")
                 .getPublicURL(path: fileName)
             return url.absoluteString
         } catch {
@@ -669,28 +956,9 @@ class AppState: ObservableObject {
     // MARK: - Infrastructure Features
 
     func fetchInfraFeatures() async {
-        do {
-            struct InfraRow: Decodable {
-                let name: String
-                let type: String
-                let coordinates: [[Double]]  // [[lng, lat], ...]
-                let extensionKm: String?
-                let reason: String?
-                let status: String?
-                let forecast: String?
-                enum CodingKeys: String, CodingKey {
-                    case name, type, coordinates
-                    case extensionKm  = "extension_km"
-                    case reason, status, forecast
-                }
-            }
-            let rows: [InfraRow] = try await supabase
-                .from("infra_features")
-                .select()
-                .execute()
-                .value
-
-            let features = rows.compactMap { row -> BikeInfraFeature? in
+        // Helper: rebuild domain features from cached/fetched rows.
+        func toFeatures(_ rows: [CachedInfraRow]) -> [BikeInfraFeature] {
+            rows.compactMap { row -> BikeInfraFeature? in
                 guard let infraType = InfraType(rawValue: row.type) else { return nil }
                 let coords = row.coordinates.map {
                     CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0])
@@ -704,23 +972,53 @@ class AppState: ObservableObject {
                     forecast: row.forecast
                 )
             }
-            await MainActor.run {
-                self.infraFeatures = features
+        }
+
+        // 1. Cache fast path.
+        if let cached = loadCache("infra_cache.json", CachedInfraRow.self) {
+            let features = toFeatures(cached.rows)
+            await MainActor.run { self.infraFeatures = features }
+            let age = Date().timeIntervalSince(cached.timestamp)
+            print("fetchInfraFeatures cache hit (\(features.count) features, age \(Int(age))s)")
+            // Show the cache right away, but always refresh once per launch so
+            // new layers (e.g. Via Proibida) appear without waiting 24 h.
+            if age < 60 { return }
+        }
+
+        do {
+            // Paginate — RMSP has ~9k features, well over Supabase's 1000-row cap.
+            let pageSize = 1000
+            var rows: [CachedInfraRow] = []
+            var offset = 0
+            while true {
+                let page: [CachedInfraRow] = try await supabase
+                    .from("infra_features")
+                    .select()
+                    .order("id", ascending: true)
+                    .range(from: offset, to: offset + pageSize - 1)
+                    .execute()
+                    .value
+                if page.isEmpty { break }
+                rows.append(contentsOf: page)
+                if page.count < pageSize { break }
+                offset += pageSize
             }
+
+            let features = toFeatures(rows)
+            await MainActor.run { self.infraFeatures = features }
+            saveCache("infra_cache.json", rows)
+            print("fetchInfraFeatures refreshed \(features.count) features from network")
         } catch {
-            // Fallback to hardcoded data if Supabase is unreachable
-            await MainActor.run {
-                if self.infraFeatures.isEmpty {
-                    self.infraFeatures = MapData.infraFeatures
-                }
-            }
             print("fetchInfraFeatures error: \(error)")
+            // Cache (if any) was already shown in step 1; nothing else to do.
         }
     }
 
     // MARK: - Admin
 
     var isAdmin: Bool { currentProfile?.isAdmin == true }
+    /// The admin, who chooses the moderators.
+    var isOwner: Bool { isAdmin && currentProfile?.isOwner == true }
 
     func fetchPendingPOIs() async -> [POI] {
         do {
@@ -739,10 +1037,19 @@ class AppState: ObservableObject {
         }
     }
 
-    /// Refresh just the pending count (cheaper than fetching all rows).
-    /// Called on app foreground + after every admin approve/reject so the
-    /// avatar dot stays accurate.
+    /// Atualiza apenas a contagem (mais barato que buscar todos os POIs).
+    /// Chamado no foreground do app + após cada aprovação/rejeição pra
+    /// manter o badge vermelho do avatar atualizado.
     func refreshPendingCount() async {
+        // If the profile hasn't loaded yet, wait for it (max ~3 s) so we
+        // don't early-out as "not admin" when actually the user IS admin —
+        // that was the bug that left the red badge empty.
+        if currentProfile == nil {
+            for _ in 0..<30 {
+                try? await Task.sleep(nanoseconds: 100_000_000) // 100 ms
+                if currentProfile != nil { break }
+            }
+        }
         guard isAdmin else {
             await MainActor.run { pendingPOICount = 0 }
             return
@@ -756,15 +1063,10 @@ class AppState: ObservableObject {
                 .value
             await MainActor.run { pendingPOICount = rows.count }
         } catch {
-            // leave count as-is on transient errors
+            // mantém contagem atual em erros transientes
         }
     }
 
-    // approvePOI / rejectPOI — mirrors BikeMap SJC's admin flow exactly:
-    // status update → refetch (pick up the trigger-renamed title) →
-    // in-place replace → centerOnCoordinate → background forced re-fetch
-    // → notify-poi-approved fan-out (payload carries author_id so the
-    // submitter gets a "your point was approved" push).
     func approvePOI(_ poi: POI) async throws {
         try await supabase
             .from("pois")
@@ -773,8 +1075,8 @@ class AppState: ObservableObject {
             .execute()
 
         // The server-side trigger `assign_code_on_approve` assigns a fresh
-        // <PREFIX><####> code and prepends it to the title. Re-fetch the row
-        // so the local copy uses the new title instead of the old one.
+        // PA0001/RP0042/etc. code and prepends it to the title. Re-fetch the
+        // row so the local copy uses the new title instead of the old one.
         var finalPOI = poi
         var authorIdStr: String? = nil
         if let rows: [POIRow] = try? await supabase
@@ -795,11 +1097,20 @@ class AppState: ObservableObject {
             self.layerVisibility[finalPOI.type] = true
             self.centerOnCoordinate = finalPOI.coordinate
             pendingPOICount = max(0, pendingPOICount - 1)
-            showToast(String(localized: "✅ Point approved and published on the map."))
+            showToast(L("✅ Point approved and published on the map.", "✅ Punto aprobado y publicado en el mapa."))
+        }
+        // Refresh cache in the background, but make sure the just-approved POI
+        // survives the refresh even if Postgres read-after-write isn't perfectly
+        // consistent yet.
+        let approvedId = poi.id
+        Task { [weak self] in
+            await self?.fetchPOIsForcingRefresh(ensuringIncludes: poi, idForCheck: approvedId)
         }
 
-        // notify-poi-approved fires AFTER local state is updated so the
-        // payload carries the final code-prefixed title.
+        // notify-poi-approved fires AFTER the local state is updated so the
+        // payload carries the final code-prefixed title (e.g. FU0042 - …),
+        // which the user sees on the lock screen and in the POI detail sheet
+        // after tapping the push.
         var body: [String: String] = [
             "poi_id":      finalPOI.id,
             "poi_type":    finalPOI.type,
@@ -815,9 +1126,6 @@ class AppState: ObservableObject {
     }
 
     func rejectPOI(_ poi: POI) async throws {
-        // Reject = DELETE the row entirely. The pois_archive trigger keeps a
-        // 30-day backup; the on_poi_deleted trigger decrements the author's
-        // contribution_count so it stops counting toward the ranking.
         print("rejectPOI: DELETE \(poi.id)")
         let resp = try await supabase
             .from("pois")
@@ -829,40 +1137,53 @@ class AppState: ObservableObject {
             self.pois.removeAll { $0.id == poi.id }
             self.userPOIs.removeAll { $0.id == poi.id }
             pendingPOICount = max(0, pendingPOICount - 1)
-            showToast(String(localized: "🗑️ Point rejected."))
+            showToast(L("🗑️ Point rejected.", "🗑️ Punto rechazado."))
         }
+        await fetchPOIsForcingRefresh()
         print("rejectPOI: done for \(poi.id)")
     }
 
-    /// Forces a fresh fetch from Supabase even if in-memory state is stale.
-    /// Used after admin actions that mutate the public POI set. If
-    /// `ensuringIncludes` is provided, the POI is re-injected when the server
-    /// fetch happens to miss it (read-after-write lag) so the map stays
-    /// consistent with what the admin just did.
+    /// Forces a fresh fetch from Supabase even if the disk cache is still
+    /// within its TTL. Used after admin actions that mutate the public POI set.
+    /// If `ensuringIncludes` is provided, the POI is re-injected into the
+    /// in-memory array if the server fetch happens to miss it (read-after-write
+    /// lag, etc.) so the map stays consistent with what the admin just did.
     private func fetchPOIsForcingRefresh(ensuringIncludes ensure: POI? = nil,
                                          idForCheck ensureId: String? = nil) async {
+        let pageSize = 1000
+        var all: [POIRow] = []
+        var offset = 0
         do {
-            let rows: [POIRow] = try await supabase
-                .from("pois")
-                .select()
-                .eq("status", value: "approved")
-                .execute()
-                .value
-            var finalPOIs = rows.map(\.asPOI)
+            while true {
+                let page: [POIRow] = try await supabase
+                    .from("pois")
+                    .select()
+                    .eq("status", value: "approved")
+                    .order("id", ascending: true)
+                    .range(from: offset, to: offset + pageSize - 1)
+                    .execute()
+                    .value
+                if page.isEmpty { break }
+                all.append(contentsOf: page)
+                if page.count < pageSize { break }
+                offset += pageSize
+            }
+            var finalPOIs = all.map(\.asPOI)
             if let ensure, let id = ensureId,
                !finalPOIs.contains(where: { $0.id == id }) {
                 finalPOIs.append(ensure)
                 print("fetchPOIsForcingRefresh: server missed \(id); re-injected locally")
             }
             await MainActor.run { self.pois = finalPOIs }
+            saveCache("pois_cache.json", all)
             print("fetchPOIsForcingRefresh: \(finalPOIs.count) POIs in array")
         } catch {
             print("fetchPOIsForcingRefresh error: \(error)")
         }
     }
 
-    /// Allows an admin to edit title, description, and location of any POI.
-    /// Pass `lat`/`lng` to also relocate; omit to keep the existing position.
+    /// Permite que o admin edite título, descrição e localização de qualquer POI.
+    /// Passe `lat`/`lng` pra também relocar; omita pra manter a posição atual.
     func updatePOIContent(_ poi: POI,
                           title: String,
                           description: String,
@@ -901,8 +1222,23 @@ class AppState: ObservableObject {
                     author: poi.author, createdAt: poi.createdAt
                 )
             }
-            showToast("✏️ Point updated.")
+            showToast(L("✏️ Point updated.", "✏️ Punto actualizado."))
         }
+    }
+
+    /// Admin deleta qualquer ponto do mapa (incluindo aprovados).
+    func adminDeletePOI(_ poi: POI) async throws {
+        guard isAdmin else { return }
+        try await supabase.from("pois").delete().eq("id", value: poi.id).execute()
+        await MainActor.run {
+            pois.removeAll { $0.id == poi.id }
+            userPOIs.removeAll { $0.id == poi.id }
+            if selectedPOI?.id == poi.id { selectedPOI = nil }
+            showToast(L("🗑️ Point deleted from the map.", "🗑️ Punto eliminado del mapa."))
+        }
+        // Persist the new state so other devices / next cold launch don't
+        // resurrect the deleted pin from the disk cache.
+        await fetchPOIsForcingRefresh()
     }
 
     // MARK: - Unread furto notifications
@@ -912,6 +1248,9 @@ class AppState: ObservableObject {
     /// surface again. Called on app launch/foreground so users who open the
     /// app from the home screen (not via the push tap) still land on the new
     /// stolen-bike point.
+    /// Fetches all unread community-alert notifications for the current user
+    /// and surfaces them via `unreadAlerts`. Does NOT auto-open the detail
+    /// sheet — the user must tap the banner to navigate to a specific alert.
     func openLatestUnreadFurtoIfAny() async {
         guard let userId = currentUserId else { return }
         struct NotifRow: Decodable {
@@ -937,13 +1276,14 @@ class AppState: ObservableObject {
                 guard let pid = n.poi_id else { return nil }
                 return UnreadAlert(
                     id: n.id, poiId: pid,
-                    title: n.title ?? "Missing bike",
+                    title: n.title ?? L("Missing bike", "Bici desaparecida"),
                     body: n.body ?? "",
                     lat: n.lat, lng: n.lng
                 )
             }
             await MainActor.run {
                 self.unreadAlerts = alerts
+                // Keep the furto layer visible so the pins show on the map.
                 if !alerts.isEmpty {
                     self.layerVisibility[POIType.furto.rawValue] = true
                 }
@@ -953,16 +1293,77 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Community activity feed: 5 most recent approved POIs (excluding
+    /// furto) plus every furto alert from the past `furtoWindowDays`.
+    /// Shown on the Notifications tab of Meu Perfil.
+    func fetchRecentActivity(approvedLimit: Int = 5, furtoWindowDays: Int = 30) async {
+        do {
+            // 5 latest non-furto approvals
+            let approved: [POIRow] = try await supabase
+                .from("pois")
+                .select()
+                .eq("status", value: "approved")
+                .neq("type", value: "furto")
+                .order("created_at", ascending: false)
+                .limit(approvedLimit)
+                .execute()
+                .value
+
+            // All furto alerts in the past N days
+            let since = ISO8601DateFormatter().string(
+                from: Date().addingTimeInterval(-Double(furtoWindowDays) * 86_400))
+            let furtos: [POIRow] = try await supabase
+                .from("pois")
+                .select()
+                .eq("status", value: "approved")
+                .eq("type", value: "furto")
+                .gte("created_at", value: since)
+                .order("created_at", ascending: false)
+                .execute()
+                .value
+
+            let approvedEntries: [ActivityEntry] = approved.map { row in
+                ActivityEntry(
+                    id: "approved_\(row.id)",
+                    kind: .approved,
+                    typeRaw: row.type,
+                    title: row.title,
+                    authorUsername: row.authorUsername,
+                    lat: row.lat, lng: row.lng,
+                    when: row.createdAt ?? Date(),
+                    poi: row.asPOI
+                )
+            }
+            let furtoEntries: [ActivityEntry] = furtos.map { row in
+                ActivityEntry(
+                    id: "furto_\(row.id)",
+                    kind: .furtoAlert,
+                    typeRaw: row.type,
+                    title: row.title,
+                    authorUsername: row.authorUsername,
+                    lat: row.lat, lng: row.lng,
+                    when: row.createdAt ?? Date(),
+                    poi: row.asPOI
+                )
+            }
+            let merged = (approvedEntries + furtoEntries)
+                .sorted { $0.when > $1.when }
+            await MainActor.run { self.recentActivity = merged }
+        } catch {
+            print("fetchRecentActivity error: \(error)")
+        }
+    }
+
     /// Loads recent notifications for the profile screen.
     func fetchNotifications() async {
         guard let userId = currentUserId else { return }
         do {
             let rows: [NotificationEntry] = try await supabase
                 .from("notifications")
-                .select("id,type,poi_id,title,body,lat,lng,read_at,created_at")
+                .select("id,type,poi_id,title,body,lat,lng,read_at,created_at,ref_id")
                 .eq("user_id", value: userId)
                 .order("created_at", ascending: false)
-                .limit(30)
+                .limit(50)
                 .execute()
                 .value
             await MainActor.run { self.notifications = rows }
@@ -971,7 +1372,30 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Open a notification from the profile list — same effect as tapping the
+    /// inline banner: opens the POI detail and marks the notification read.
     func openNotification(_ entry: NotificationEntry) async {
+        if entry.type.hasPrefix("friend_") {
+            await MainActor.run {
+                self.selectedTab = .friends
+                self.showFriendsList = true
+            }
+        }
+        if entry.type == "ride_like" {
+            await MainActor.run { self.selectedTab = .rides }
+        }
+        if entry.type.hasPrefix("group_ride_") {
+            await MainActor.run {
+                self.selectedTab = .friends
+                self.showGroupRides = true
+            }
+        }
+        if entry.type == "admin_message" {
+            await MainActor.run {
+                self.selectedTab = .profile
+                self.showTeamMessages = true
+            }
+        }
         if let pid = entry.poi_id {
             let poi: POI
             if let existing = pois.first(where: { $0.id == pid }) {
@@ -986,6 +1410,8 @@ class AppState: ObservableObject {
             }
             await MainActor.run {
                 self.selectedPOI = poi
+                self.selectedTab = .map
+                self.centerOnCoordinate = poi.coordinate
                 self.layerVisibility[poi.type] = true
                 if !self.pois.contains(where: { $0.id == poi.id }) {
                     self.pois.append(poi)
@@ -1005,6 +1431,8 @@ class AppState: ObservableObject {
         }
     }
 
+    /// User tapped an unread-alert banner — open the POI detail sheet for it
+    /// and mark the notification as read so it disappears from the banner.
     func openAlert(_ alert: UnreadAlert) async {
         let poi: POI
         if let existing = pois.first(where: { $0.id == alert.poiId }) {
@@ -1019,12 +1447,15 @@ class AppState: ObservableObject {
         }
         await MainActor.run {
             self.selectedPOI = poi
+            self.centerOnCoordinate = poi.coordinate
             self.layerVisibility[POIType.furto.rawValue] = true
             if !self.pois.contains(where: { $0.id == poi.id }) {
                 self.pois.append(poi)
             }
+            // Remove from the unread banner list immediately.
             self.unreadAlerts.removeAll { $0.id == alert.id }
         }
+        // Persist the read state server-side.
         try? await supabase
             .from("notifications")
             .update(["read_at": ISO8601DateFormatter().string(from: Date())])
@@ -1034,21 +1465,36 @@ class AppState: ObservableObject {
 
     // MARK: - Push Notifications
 
+    /// APNs hands the device token to the AppDelegate, which may arrive
+    /// BEFORE we've signed the user in (RLS on `push_tokens` requires a uid).
+    /// We stash the last-seen token here so we can persist it as soon as
+    /// auth completes.
+    private var pendingPushToken: String?
+
     func requestPushPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, err in
+            print("requestPushPermission: granted=\(granted) err=\(String(describing: err))")
             if granted {
                 DispatchQueue.main.async {
+                    print("requestPushPermission: calling registerForRemoteNotifications")
                     UIApplication.shared.registerForRemoteNotifications()
                 }
             }
         }
+        // If we already have a token cached from an earlier launch and now
+        // know who the user is, persist it.
+        if let tok = pendingPushToken, currentUserId != nil {
+            savePushToken(tok)
+        }
     }
 
     func savePushToken(_ token: String) {
+        pendingPushToken = token
         // RLS on push_tokens requires user_id = auth.uid().
-        // If the APNs token arrives before login, skip; we'll re-register after signIn / restoreSession.
+        // If the APNs token arrives before login, hold it in `pendingPushToken`
+        // and re-attempt on next requestPushPermission.
         guard let userId = currentUserId else {
-            print("savePushToken skipped: not authenticated yet")
+            print("savePushToken: holding \(token.prefix(12))… until login")
             return
         }
         Task {
@@ -1067,6 +1513,7 @@ class AppState: ObservableObject {
                     .upsert(TokenRow(token: token, platform: "ios", userId: userId),
                             onConflict: "token")
                     .execute()
+                print("savePushToken: ✅ saved \(token.prefix(12))… for user \(userId)")
             } catch {
                 print("savePushToken error: \(error)")
             }
@@ -1075,41 +1522,67 @@ class AppState: ObservableObject {
 
     // MARK: - Ranking
 
-    func rankedUsers() async -> [(username: String, profile: ProfileRow)] {
-        do {
-            let profiles: [ProfileRow] = try await supabase
-                .from("profiles")
-                .select()
-                .order("contribution_count", ascending: false)
-                .limit(50)
-                .execute()
-                .value
-            return profiles.map { (username: $0.username, profile: $0) }
-        } catch {
-            return []
+    /// One row of `map_contributors`.
+    struct Contributor: Decodable, Identifiable {
+        let rank: Int
+        let isMe: Bool
+        let profile: ProfileRow
+        var id: UUID { profile.id }
+        private enum Keys: String, CodingKey { case rank, is_me }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            rank = try c.decode(Int.self, forKey: .rank)
+            isMe = try c.decode(Bool.self, forKey: .is_me)
+            profile = try ProfileRow(from: decoder)
         }
+    }
+
+    /// Who added points with this city's app, wherever the account was created:
+    /// the 20 first, plus my own row when further down (last when I never added
+    /// one). Nil = could not load.
+    func rankedUsers() async -> [Contributor]? {
+        try? await supabase.rpc("map_contributors").execute().value
     }
 
     // MARK: - Admin moderation
 
+    /// Calls the `admin-moderate-user` edge function with one of:
+    /// `block` / `unblock` / `delete`. Returns true on success.
     @discardableResult
     func moderateUser(_ targetId: UUID, action: String) async -> Bool {
-        guard isAdmin else { return false }
+        guard isAdmin else {
+            print("moderateUser: caller is not admin (currentProfile?.isAdmin = \(currentProfile?.isAdmin ?? false))")
+            return false
+        }
         struct Body: Encodable {
             let target_user_id: String
             let action: String
         }
         do {
-            try await supabase.functions.invoke(
-                "admin-moderate-user",
-                options: .init(body: Body(
-                    target_user_id: targetId.uuidString,
-                    action: action
-                ))
-            )
-            return true
+            // Use a manual URLRequest so we can inspect the response body —
+            // supabase.functions.invoke surfaces only the typed result, not
+            // the raw JSON which contains the actual error string we need.
+            let url = URL(string: "https://dcxnctllnmhxferekyfg.supabase.co/functions/v1/admin-moderate-user")!
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+            // Forward the user's session access token as Bearer.
+            let session = try await supabase.auth.session
+            req.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+
+            req.httpBody = try JSONEncoder().encode(Body(
+                target_user_id: targetId.uuidString,
+                action: action
+            ))
+
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let body = String(data: data, encoding: .utf8) ?? "<no body>"
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            print("moderateUser \(action): HTTP \(code) body=\(body)")
+            return (200...299).contains(code)
         } catch {
-            print("moderateUser \(action) failed: \(error)")
+            print("moderateUser \(action) threw: \(error)")
             return false
         }
     }

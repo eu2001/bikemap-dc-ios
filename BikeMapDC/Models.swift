@@ -4,8 +4,6 @@ import SwiftUI
 
 // MARK: - Infrastructure Types
 
-/// DC Bike Map cycle-route categories, mirroring the official legend.
-/// Order here drives the legend / Layers panel display order.
 enum InfraType: String, CaseIterable, Codable {
     case protected_lane        // double dark-green line
     case bike_lane             // solid dark line
@@ -59,15 +57,15 @@ enum InfraType: String, CaseIterable, Codable {
 
     var label: String {
         switch self {
-        case .off_street_trail:     return String(localized: "Off-Street Trail")
-        case .protected_lane:       return String(localized: "Protected Bike Lane")
-        case .contraflow_lane:      return String(localized: "Contraflow Lane")
-        case .bike_lane:            return String(localized: "Bike Lane")
-        case .bus_bike_lane:        return String(localized: "Bus/Bike Lane")
-        case .shared_lane:          return String(localized: "Shared Lane (Sharrow)")
-        case .signed_route:         return String(localized: "On-Street Signed Route")
-        case .unpaved_trail:        return String(localized: "Unpaved Trail")
-        case .mountain_bike_trail:  return String(localized: "Mountain Bike Trail")
+        case .off_street_trail:     return L("Off-Street Trail", "Sendero fuera de calle")
+        case .protected_lane:       return L("Protected Bike Lane", "Ciclovía protegida")
+        case .contraflow_lane:      return L("Contraflow Lane", "Carril a contraflujo")
+        case .bike_lane:            return L("Bike Lane", "Ciclovía")
+        case .bus_bike_lane:        return L("Bus/Bike Lane", "Carril bus/bici")
+        case .shared_lane:          return L("Shared Lane (Sharrow)", "Carril compartido (sharrow)")
+        case .signed_route:         return L("On-Street Signed Route", "Ruta señalizada en calle")
+        case .unpaved_trail:        return L("Unpaved Trail", "Sendero sin pavimentar")
+        case .mountain_bike_trail:  return L("Mountain Bike Trail", "Sendero de MTB")
         }
     }
 }
@@ -86,8 +84,6 @@ struct BikeInfraFeature {
 
 // MARK: - POI Type
 
-/// DC Bike Map amenities + user reports, mirroring the legend.
-/// Order here drives the legend / Layers panel display order.
 enum POIType: String, CaseIterable, Codable {
     // Featured (top of list)
     case secure_parking        // Secure Bike Parking
@@ -130,20 +126,20 @@ enum POIType: String, CaseIterable, Codable {
 
     var label: String {
         switch self {
-        case .trail_access:        return String(localized: "Trail Access Point")
-        case .capital_bikeshare:   return String(localized: "Capital Bikeshare")
-        case .fixit_stand:         return String(localized: "Fix-it Stand")
-        case .bike_shop:           return String(localized: "Bike Sales & Repairs")
-        case .secure_parking:      return String(localized: "Bike Parking")
-        case .water_fill:          return String(localized: "Water Fill Stations")
-        case .restroom:            return String(localized: "Public Restrooms")
-        case .metrorail:           return String(localized: "Metro")
-        case .commuter_rail:       return String(localized: "Commuter Rail Station")
-        case .rec_center:          return String(localized: "DC Recreation Center")
-        case .landmark:            return String(localized: "Landmark")
-        case .furto:               return String(localized: "Bike Thefts")
-        case .acidente_ferido:     return String(localized: "Cyclist Accidents")
-        case .acidente_morte:      return String(localized: "Fatal Accidents")
+        case .trail_access:        return L("Trail Access Point", "Punto de acceso al sendero")
+        case .capital_bikeshare:   return L("Capital Bikeshare", "Capital Bikeshare")
+        case .fixit_stand:         return L("Fix-it Stand", "Estación de reparación")
+        case .bike_shop:           return L("Bike Sales & Repairs", "Venta y reparación de bicis")
+        case .secure_parking:      return L("Bike Parking", "Estacionamiento de bicis")
+        case .water_fill:          return L("Water Fill Stations", "Estaciones de agua")
+        case .restroom:            return L("Public Restrooms", "Baños públicos")
+        case .metrorail:           return L("Metro", "Metro")
+        case .commuter_rail:       return L("Commuter Rail Station", "Estación de tren regional")
+        case .rec_center:          return L("DC Recreation Center", "Centro recreativo de DC")
+        case .landmark:            return L("Landmark", "Punto de interés")
+        case .furto:               return L("Bike Thefts", "Robos de bicis")
+        case .acidente_ferido:     return L("Cyclist Accidents", "Accidentes de ciclistas")
+        case .acidente_morte:      return L("Fatal Accidents", "Accidentes fatales")
         }
     }
 
@@ -194,12 +190,42 @@ struct POI: Identifiable, Codable, Equatable {
     var description: String
     var author: String
     var createdAt: Date?
+    /// Who added the point (for "Denunciar" / "Bloquear"); nil for old caches.
+    var authorId: UUID? = nil
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: lat, longitude: lng)
     }
 
     var poiType: POIType { POIType(rawValue: type) ?? .secure_parking }
+
+    /// Some imported texts have a literal "\\n" instead of a line break.
+    private var textLines: [String] {
+        description.replacingOccurrences(of: "\\n", with: "\n").components(separatedBy: "\n")
+    }
+
+    private static func isSource(_ line: String) -> Bool {
+        line.trimmingCharacters(in: .whitespaces).hasPrefix("Source:")
+    }
+
+    /// Description without the "Fonte: …" line, for the card.
+    var cardDescription: String {
+        textLines.filter { !Self.isSource($0) }.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Where the data came from (the "Fonte: …" line), for the ⓘ button.
+    var source: String? {
+        guard let line = textLines.first(where: Self.isSource) else { return nil }
+        let text = line.trimmingCharacters(in: .whitespaces).dropFirst("Source:".count)
+            .trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? nil : text
+    }
+
+    /// Our own data imports have no user account behind them.
+    var authorDisplayName: String {
+        ["admin", "osm", "curated"].contains(author) ? L("BikeMap team", "Equipo BikeMap") : author
+    }
 }
 
 
@@ -248,8 +274,6 @@ struct AvatarView: View {
     }
 }
 
-// DC fauna avatars — Washington, D.C. native / urban wildlife,
-// listed alphabetically by display name.
 let avatarList: [(id: String, name: String)] = [
     ("bobcat",   "Bobcat"),
     ("cardinal", "Cardinal"),
@@ -262,3 +286,53 @@ let avatarList: [(id: String, name: String)] = [
     ("skunk",    "Skunk"),
     ("squirrel", "Squirrel")
 ]
+
+// MARK: - Bike Route (Phase 2)
+
+/// A bike-optimized route returned by the `bike-route` edge function.
+/// Coordinates are in device order (lat/lng) ready for MKPolyline.
+struct BikeRoute: Equatable {
+    let coordinates: [CLLocationCoordinate2D]
+    let distanceMeters: Double
+    let durationSeconds: Double
+    let profile: String
+
+    static func == (lhs: BikeRoute, rhs: BikeRoute) -> Bool {
+        lhs.distanceMeters == rhs.distanceMeters &&
+        lhs.durationSeconds == rhs.durationSeconds &&
+        lhs.profile == rhs.profile &&
+        lhs.coordinates.count == rhs.coordinates.count &&
+        zip(lhs.coordinates, rhs.coordinates).allSatisfy {
+            $0.latitude == $1.latitude && $0.longitude == $1.longitude
+        }
+    }
+
+    /// Formatted "X km" or "X m" for the banner.
+    var distanceLabel: String {
+        RideFormat.km(distanceMeters, digits: 1)
+    }
+
+    /// Formatted "X min" (rounded up), or "Xh Ymin" if long.
+    var durationLabel: String {
+        let mins = Int((durationSeconds / 60).rounded(.up))
+        if mins < 60 { return "\(mins) min" }
+        let h = mins / 60, m = mins % 60
+        return m == 0 ? "\(h)h" : "\(h)h \(m)min"
+    }
+}
+
+/// Wire-format response from `bike-route` — decoded straight from the JSON
+/// the edge function returns.
+struct BikeRouteResponse: Decodable {
+    let coordinates: [[Double]]   // GeoJSON: [lng, lat]
+    let distance_m: Double
+    let duration_s: Double
+    let profile: String
+    let bbox: [Double]?           // [minLng, minLat, maxLng, maxLat]
+}
+
+/// Overlay for the currently-planned bike route. The `route` backreference
+/// lets us detect "is this the same route already drawn".
+final class RoutePolyline: MKPolyline {
+    var route: BikeRoute?
+}

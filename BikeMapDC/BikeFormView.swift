@@ -14,9 +14,8 @@ struct BikeFormView: View {
     @State private var aro          = ""
     @State private var serialNumber = ""
     @State private var details      = ""
-    @State private var bikeType     = "conventional"
 
-    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var showPhotoMenu = false
     @State private var photoData:     Data?
     @State private var photoImage:    UIImage?
 
@@ -26,7 +25,7 @@ struct BikeFormView: View {
     private var isEditing: Bool { existing != nil }
 
     // Aro presets
-    private let aroOptions = ["20\"", "24\"", "26\"", "27.5\"", "29\"", "700c", "Other"]
+    private let aroOptions = ["20\"", "24\"", "26\"", "27.5\"", "29\"", "700c", L("Other", "Otro")]
 
     var body: some View {
         NavigationStack {
@@ -62,13 +61,14 @@ struct BikeFormView: View {
                                     }
                             }
 
-                            PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                            Button { showPhotoMenu = true } label: {
                                 Image(systemName: "camera.fill")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(8)
                                     .background(Color.blue, in: Circle())
                             }
+                            .buttonStyle(.borderless)
                             .offset(x: 44, y: 44)
                         }
                         .padding(.vertical, 8)
@@ -78,30 +78,24 @@ struct BikeFormView: View {
                 }
 
                 // MARK: Basic info
-                Section("Identification") {
-                    TextField("Bike nickname *", text: $nickname)
-                    Picker("Type", selection: $bikeType) {
-                        Text("Conventional").tag("conventional")
-                        Text("E-bike").tag("ebike")
-                    }
-                    .pickerStyle(.segmented)
-                    .listRowInsets(.init(top: 8, leading: 16, bottom: 8, trailing: 16))
-                    TextField("Brand (e.g. Trek, Specialized, Cannondale…)", text: $brand)
+                Section(L("Identification", "Identificación")) {
+                    TextField(L("Bike nickname *", "Apodo de la bici *"), text: $nickname)
+                    TextField(L("Brand (e.g. Trek, Specialized, Scott…)", "Marca (ej: Trek, Specialized, Scott…)"), text: $brand)
                     TextField("Color", text: $color)
-                    Picker("Wheel size", selection: $aro) {
-                        Text("Select").tag("")
+                    Picker(L("Wheel size", "Rodada"), selection: $aro) {
+                        Text(L("Select", "Seleccionar")).tag("")
                         ForEach(aroOptions, id: \.self) { Text($0).tag($0) }
                     }
                 }
 
-                Section("Security") {
-                    TextField("Serial number", text: $serialNumber)
+                Section(L("Security", "Seguridad")) {
+                    TextField(L("Serial number", "Número de serie"), text: $serialNumber)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.characters)
                 }
 
-                Section("Additional details") {
-                    TextField("E.g. marks, stickers, special components…",
+                Section(L("Additional details", "Detalles adicionales")) {
+                    TextField(L("E.g. marks, stickers, special parts…", "Ej: marcas, calcomanías, componentes especiales…"),
                               text: $details, axis: .vertical)
                         .lineLimit(3...6)
                 }
@@ -122,7 +116,7 @@ struct BikeFormView: View {
                             if loading {
                                 ProgressView().tint(.white)
                             } else {
-                                Text(isEditing ? "Save changes" : "Register bike")
+                                Text(isEditing ? L("Save changes", "Guardar cambios") : L("Register bike", "Registrar bici"))
                                     .fontWeight(.semibold)
                             }
                         }
@@ -133,21 +127,18 @@ struct BikeFormView: View {
                     .foregroundStyle(.white)
                 }
             }
-            .navigationTitle(isEditing ? "Editar Bike" : "Nova Bike")
+            .navigationTitle(isEditing ? L("Edit bike", "Editar bici") : L("New bike", "Nueva bici"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button(L("Cancel", "Cancelar")) { dismiss() }
                 }
             }
             .onAppear { prefill() }
-            .onChange(of: selectedPhoto) { _, item in
-                Task {
-                    if let data = try? await item?.loadTransferable(type: Data.self) {
-                        photoData  = data
-                        photoImage = UIImage(data: data)
-                    }
-                }
+            .profilePhotoPicker(isPresented: $showPhotoMenu, title: L("Bike photo", "Foto de la bici"),
+                                maxDimension: 1600, crop: .square) { data in
+                photoData  = data
+                photoImage = UIImage(data: data)
             }
         }
         .presentationDetents([.large])
@@ -162,7 +153,6 @@ struct BikeFormView: View {
         aro          = b.aro
         serialNumber = b.serialNumber
         details      = b.details
-        bikeType     = b.bikeType.isEmpty ? "conventional" : b.bikeType
     }
 
     private func save() async {
@@ -178,13 +168,11 @@ struct BikeFormView: View {
                 b.aro          = aro
                 b.serialNumber = serialNumber
                 b.details      = details
-                b.bikeType     = bikeType
                 try await appState.updateBike(b, imageData: photoData)
             } else {
                 try await appState.addBike(nickname: name, brand: brand, color: color,
                                            aro: aro, serialNumber: serialNumber,
-                                           details: details, bikeType: bikeType,
-                                           imageData: photoData)
+                                           details: details, imageData: photoData)
             }
             dismiss()
         } catch {

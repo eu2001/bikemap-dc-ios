@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 struct EditProfileView: View {
@@ -9,21 +10,66 @@ struct EditProfileView: View {
     @State private var saving        = false
     @State private var errorMsg      = ""
 
-    // In-app language override (read & written through @AppStorage so the
-    // root view re-applies the locale immediately).
-    @AppStorage("appLanguage") private var appLanguageRaw: String = AppLanguage.system.rawValue
+    // Photo upload (Phase 1.2)
+    @State private var showPhotoMenu = false
+    @State private var photoBusy = false
+    @State private var photoErrorMsg = ""
 
-    // Change password
-    @State private var showChangePw   = false
-
-    // Delete account (App Store Guideline 5.1.1(v))
-    @State private var showDeleteConfirm   = false
-    @State private var deleting            = false
-    @State private var deleteErrorMsg      = ""
 
     var body: some View {
         NavigationStack {
             Form {
+
+                // MARK: Foto de perfil (uploaded photo — wins over the asset avatar below)
+                Section {
+                    HStack(spacing: 14) {
+                        // Preview
+                        Group {
+                            if photoBusy {
+                                ProgressView()
+                                    .frame(width: 68, height: 68)
+                            } else {
+                                ProfileAvatarView(
+                                    avatarUrl: appState.currentProfile?.avatarUrl,
+                                    assetId: avatar.isEmpty ? "bobcat" : avatar,
+                                    size: 68
+                                )
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button {
+                                showPhotoMenu = true
+                            } label: {
+                                Label(appState.currentProfile?.avatarUrl == nil ? L("Add photo", "Agregar foto") : L("Change photo", "Cambiar foto"),
+                                      systemImage: "camera.on.rectangle")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(photoBusy)
+                            if appState.currentProfile?.avatarUrl != nil {
+                                Button(role: .destructive) {
+                                    Task { await removePhoto() }
+                                } label: {
+                                    Label(L("Remove photo", "Quitar foto"), systemImage: "trash")
+                                        .font(.subheadline)
+                                }
+                                .disabled(photoBusy)
+                            }
+                        }
+                        Spacer()
+                    }
+                    if !photoErrorMsg.isEmpty {
+                        Label(photoErrorMsg, systemImage: "xmark.circle.fill")
+                            .foregroundStyle(.red)
+                            .font(.caption)
+                    }
+                } header: {
+                    Text(L("Profile photo", "Foto de perfil"))
+                } footer: {
+                    Text(appState.currentProfile?.avatarUrl == nil
+                         ? L("Take a photo, pick from your library or choose a file. Without a photo, the avatar below is shown.", "Toma una foto, elige de la galería o de un archivo. Sin foto, se muestra el avatar de abajo.")
+                         : L("Your photo is being used. The avatar below shows if you remove the photo.", "Se está usando tu foto. El avatar de abajo aparece si quitas la foto."))
+                }
+
 
                 // MARK: Avatar picker
                 Section("Avatar") {
@@ -58,7 +104,7 @@ struct EditProfileView: View {
                                     .frame(width: 36, height: 36)
                                     .background(Color(.systemGray5), in: RoundedRectangle(cornerRadius: 8))
                                     .foregroundStyle(.secondary)
-                                Text("None").foregroundStyle(.primary)
+                                Text(L("None", "Ninguna")).foregroundStyle(.primary)
                                 Spacer()
                                 if selectedBikeId == nil {
                                     Image(systemName: "checkmark").foregroundStyle(.blue)
@@ -107,32 +153,9 @@ struct EditProfileView: View {
                             .buttonStyle(.plain)
                         }
                     } header: {
-                        Text("Primary bike")
+                        Text(L("Main bike", "Bici principal"))
                     } footer: {
-                        Text("Featured on your profile.")
-                    }
-                }
-
-                // MARK: Language
-                Section {
-                    Picker(selection: $appLanguageRaw) {
-                        ForEach(AppLanguage.allCases) { lang in
-                            Text(lang.label).tag(lang.rawValue)
-                        }
-                    } label: {
-                        Label("Language", systemImage: "globe")
-                    }
-                } footer: {
-                    Text("Choose the language the app interface is displayed in.")
-                }
-
-                // MARK: Change password
-                Section {
-                    Button {
-                        showChangePw = true
-                    } label: {
-                        Label("Change password", systemImage: "lock.rotation")
-                            .foregroundStyle(.blue)
+                        Text(L("Shown with a star in My bikes.", "Aparece con una estrella en Mis bicis."))
                     }
                 }
 
@@ -144,37 +167,12 @@ struct EditProfileView: View {
                             .font(.caption)
                     }
                 }
-
-                // MARK: Delete account (App Store guideline 5.1.1(v))
-                Section {
-                    Button(role: .destructive) {
-                        deleteErrorMsg = ""
-                        showDeleteConfirm = true
-                    } label: {
-                        HStack {
-                            Label("Delete account", systemImage: "trash")
-                            Spacer()
-                            if deleting { ProgressView() }
-                        }
-                    }
-                    .disabled(deleting || saving)
-
-                    if !deleteErrorMsg.isEmpty {
-                        Label(deleteErrorMsg, systemImage: "xmark.circle.fill")
-                            .foregroundStyle(.red)
-                            .font(.caption)
-                    }
-                } header: {
-                    Text("Danger zone")
-                } footer: {
-                    Text("Your bikes and personal data will be permanently deleted. Your map contributions (points of interest, bike lanes and reports) will be kept anonymously to preserve the map's usefulness.")
-                }
             }
-            .navigationTitle("Edit Profile")
+            .navigationTitle(L("Edit profile", "Editar perfil"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button(L("Cancel", "Cancelar")) { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -183,7 +181,7 @@ struct EditProfileView: View {
                         if saving {
                             ProgressView()
                         } else {
-                            Text("Save").fontWeight(.semibold)
+                            Text(L("Save", "Guardar")).fontWeight(.semibold)
                         }
                     }
                     .disabled(saving)
@@ -194,19 +192,31 @@ struct EditProfileView: View {
                 selectedBikeId = appState.selectedBikeId
             }
         }
+        // Camera, gallery or Files (see ProfilePhotoPicker.swift). Attached to the
+        // whole screen: inside a Form row it would dismiss this sheet instead.
+        .profilePhotoPicker(
+            isPresented: $showPhotoMenu,
+            onRemove: appState.currentProfile?.avatarUrl == nil ? nil : { Task { await removePhoto() } }
+        ) { data in
+            Task { await uploadPhoto(data) }
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .sheet(isPresented: $showChangePw) {
-            ChangePasswordSheet(appState: appState)
+    }
+
+    private func uploadPhoto(_ data: Data) async {
+        photoErrorMsg = ""
+        photoBusy = true
+        defer { photoBusy = false }
+        if await appState.uploadAvatarPhoto(data) == nil {
+            photoErrorMsg = L("Couldn't upload the photo. Try again.", "No se pudo subir la foto. Inténtalo de nuevo.")
         }
-        .alert("Delete your account?", isPresented: $showDeleteConfirm) {
-            Button("Cancel", role: .cancel) {}
-            Button("Delete account", role: .destructive) {
-                Task { await deleteAccount() }
-            }
-        } message: {
-            Text("This action is permanent and cannot be undone.\n\nYour profile, registered bikes, and photos will be deleted. Your map contributions will be kept anonymously.")
-        }
+    }
+
+    private func removePhoto() async {
+        photoBusy = true
+        defer { photoBusy = false }
+        await appState.clearAvatarPhoto()
     }
 
     private func save() async {
@@ -217,30 +227,16 @@ struct EditProfileView: View {
             await MainActor.run { appState.selectedBikeId = selectedBikeId }
             dismiss()
         } catch {
-            errorMsg = "Erro ao salvar perfil. Tente novamente."
+            errorMsg = L("Error saving profile. Try again.", "Error al guardar el perfil. Inténtalo de nuevo.")
         }
         saving = false
     }
 
-    private func deleteAccount() async {
-        deleting = true
-        deleteErrorMsg = ""
-        do {
-            try await appState.deleteAccount()
-            // Server deleted the account and AppState cleared local state.
-            // Dismiss this sheet — the app will return to the welcome screen
-            // automatically because currentUserId is now nil.
-            await MainActor.run { dismiss() }
-        } catch {
-            deleteErrorMsg = String(localized: "Could not delete the account right now. Check your connection and try again.")
-        }
-        deleting = false
-    }
 }
 
 // MARK: - Change Password Sheet
 
-private struct ChangePasswordSheet: View {
+struct ChangePasswordSheet: View {
     @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
 
@@ -260,9 +256,9 @@ private struct ChangePasswordSheet: View {
                         Image(systemName: "checkmark.shield.fill")
                             .font(.system(size: 56))
                             .foregroundStyle(.green)
-                        Text("Password changed!")
+                        Text(L("Password changed!", "¡Contraseña cambiada!"))
                             .font(.title2.weight(.bold))
-                        Text("Your password was updated successfully.")
+                        Text(L("Your password was updated successfully.", "Tu contraseña se actualizó correctamente."))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
@@ -272,9 +268,9 @@ private struct ChangePasswordSheet: View {
                         Image(systemName: "lock.shield")
                             .font(.system(size: 48))
                             .foregroundStyle(.blue)
-                        Text("Change password")
+                        Text(L("Change password", "Cambiar contraseña"))
                             .font(.title2.weight(.bold))
-                        Text("Choose a password with at least 6 characters.")
+                        Text(L("Choose a password with at least 6 characters.", "Elige una contraseña de al menos 6 caracteres."))
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.secondary)
                             .font(.subheadline)
@@ -286,9 +282,9 @@ private struct ChangePasswordSheet: View {
                         HStack {
                             Group {
                                 if showNew {
-                                    TextField("New password", text: $newPassword)
+                                    TextField(L("New password", "Nueva contraseña"), text: $newPassword)
                                 } else {
-                                    SecureField("New password", text: $newPassword)
+                                    SecureField(L("New password", "Nueva contraseña"), text: $newPassword)
                                 }
                             }
                             .textContentType(.newPassword)
@@ -307,9 +303,9 @@ private struct ChangePasswordSheet: View {
                         HStack {
                             Group {
                                 if showConfirm {
-                                    TextField("Confirm new password", text: $confirmPassword)
+                                    TextField(L("Confirm new password", "Confirmar nueva contraseña"), text: $confirmPassword)
                                 } else {
-                                    SecureField("Confirm new password", text: $confirmPassword)
+                                    SecureField(L("Confirm new password", "Confirmar nueva contraseña"), text: $confirmPassword)
                                 }
                             }
                             .textContentType(.newPassword)
@@ -340,7 +336,7 @@ private struct ChangePasswordSheet: View {
                             if loading {
                                 ProgressView().tint(.white)
                             } else {
-                                Text("Save new password").fontWeight(.semibold)
+                                Text(L("Save new password", "Guardar nueva contraseña")).fontWeight(.semibold)
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -359,7 +355,7 @@ private struct ChangePasswordSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { dismiss() }
+                    Button(L("Close", "Cerrar")) { dismiss() }
                 }
             }
         }
@@ -370,10 +366,10 @@ private struct ChangePasswordSheet: View {
     private func changePassword() async {
         errorMsg = ""
         guard newPassword.count >= 6 else {
-            errorMsg = String(localized: "Password must be at least 6 characters."); return
+            errorMsg = L("The password must have at least 6 characters.", "La contraseña debe tener al menos 6 caracteres."); return
         }
         guard newPassword == confirmPassword else {
-            errorMsg = String(localized: "Passwords don't match."); return
+            errorMsg = L("Passwords don't match.", "Las contraseñas no coinciden."); return
         }
         loading = true
         defer { loading = false }
@@ -381,7 +377,7 @@ private struct ChangePasswordSheet: View {
             try await appState.changePassword(newPassword: newPassword)
             success = true
         } catch {
-            errorMsg = String(localized: "Could not change password. Please try again.")
+            errorMsg = L("Couldn't change the password. Try again.", "No se pudo cambiar la contraseña. Inténtalo de nuevo.")
         }
     }
 }

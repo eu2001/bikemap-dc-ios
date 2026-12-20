@@ -20,7 +20,7 @@ struct BikeListView: View {
                     }
                 }
             }
-            .navigationTitle("My Bikes")
+            .navigationTitle(L("My bikes", "Mis bicis"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -42,19 +42,19 @@ struct BikeListView: View {
             .sheet(item: $editingBike) { bike in
                 BikeFormView(appState: appState, existing: bike)
             }
-            .alert("Remove bike?", isPresented: .init(
+            .alert(L("Remove bike?", "¿Quitar bici?"), isPresented: .init(
                 get: { deletingBike != nil },
                 set: { if !$0 { deletingBike = nil } }
             )) {
-                Button("Cancel", role: .cancel) { deletingBike = nil }
-                Button("Remove", role: .destructive) {
+                Button(L("Cancel", "Cancelar"), role: .cancel) { deletingBike = nil }
+                Button(L("Remove", "Quitar"), role: .destructive) {
                     if let bike = deletingBike {
                         Task { try? await appState.deleteBike(bike) }
                         deletingBike = nil
                     }
                 }
             } message: {
-                Text("Tem certeza que deseja remover \"\(deletingBike?.nickname ?? "")\"?")
+                Text(L("Are you sure you want to remove \"\(deletingBike?.nickname ?? "")\"?", "¿Seguro que quieres quitar \"\(deletingBike?.nickname ?? "")\"?"))
             }
         }
     }
@@ -114,12 +114,12 @@ struct BikeListView: View {
                 Button {
                     editingBike = bike
                 } label: {
-                    Label("Edit", systemImage: "pencil")
+                    Label(L("Edit", "Editar"), systemImage: "pencil")
                 }
                 Button(role: .destructive) {
                     deletingBike = bike
                 } label: {
-                    Label("Remove", systemImage: "trash")
+                    Label(L("Remove", "Quitar"), systemImage: "trash")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -136,9 +136,9 @@ struct BikeListView: View {
             Image(systemName: "bicycle")
                 .font(.system(size: 56))
                 .foregroundStyle(.secondary)
-            Text("No bike registered")
+            Text(L("No bikes registered", "Ninguna bici registrada"))
                 .font(.headline)
-            Text("Register your bike to have all the info on hand in case it's stolen.")
+            Text(L("Register your bike to have all its info handy in case it's lost or stolen.", "Registra tu bici para tener toda su información a mano en caso de pérdida o robo."))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -146,7 +146,7 @@ struct BikeListView: View {
             Button {
                 showAddBike = true
             } label: {
-                Label("Register my bike", systemImage: "plus.circle.fill")
+                Label(L("Register my bike", "Registrar mi bici"), systemImage: "plus.circle.fill")
                     .fontWeight(.semibold)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 12)

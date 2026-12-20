@@ -14,9 +14,22 @@
 		AF26EECB2FAD1DC100F3A7E3 /* BikeMapDC.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BikeMapDC.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		AF63DF5D2FB7B52F00220CF6 /* Exceptions for "BikeMapDC" folder in "BikeMapDC" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = AF26EECA2FAD1DC100F3A7E3 /* BikeMapDC */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		AF26EECD2FAD1DC100F3A7E3 /* BikeMapDC */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				AF63DF5D2FB7B52F00220CF6 /* Exceptions for "BikeMapDC" folder in "BikeMapDC" target */,
+			);
 			path = BikeMapDC;
 			sourceTree = "<group>";
 		};
@@ -269,14 +282,16 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = BikeMapDC/BikeMapDC.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 8;
 				DEVELOPMENT_TEAM = NJ55MR8TP7;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = BikeMapDC/Info.plist;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Take a photo of your bike to save with its registry entry or theft report.";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Shows your location on the map and helps you plan safer cycling routes around D.C.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Attach a photo of your bike when registering it or filing a theft report.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Take a photo for your profile, your bike, a place on the map or a theft report.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Shows where you are on the map, plans safe routes and records your rides, also with the screen locked.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose a photo for your profile, your bike, a place on the map or a theft report.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save your ride or monthly summary image to your photos.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -286,7 +301,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.bikemap.dc;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -306,14 +321,16 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = BikeMapDC/BikeMapDC.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 8;
 				DEVELOPMENT_TEAM = NJ55MR8TP7;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = BikeMapDC/Info.plist;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Take a photo of your bike to save with its registry entry or theft report.";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Shows your location on the map and helps you plan safer cycling routes around D.C.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Attach a photo of your bike when registering it or filing a theft report.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Take a photo for your profile, your bike, a place on the map or a theft report.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Shows where you are on the map, plans safe routes and records your rides, also with the screen locked.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Choose a photo for your profile, your bike, a place on the map or a theft report.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save your ride or monthly summary image to your photos.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -323,7 +340,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.bikemap.dc;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;

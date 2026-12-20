@@ -1,4 +1,6 @@
 import SwiftUI
+import AuthenticationServices
+import CryptoKit
 
 struct WelcomeView: View {
     @ObservedObject var appState: AppState
@@ -21,9 +23,8 @@ struct WelcomeView: View {
                     Image("logo")
                         .resizable()
                         .scaledToFill()
-                        .frame(width: 160, height: 160)
+                        .frame(width: 180, height: 180)
                         .clipShape(Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.6), lineWidth: 4))
                         .shadow(color: .black.opacity(0.22), radius: 16, x: 0, y: 6)
                         .padding(.top, 56)
                         .padding(.bottom, 16)
@@ -32,18 +33,23 @@ struct WelcomeView: View {
                         Text("BikeMap DC")
                             .font(.system(size: 32, weight: .bold, design: .rounded))
                             .foregroundStyle(.primary)
-                        Text("DC Collaborative Bike Map")
+                        Text(L("Washington, DC Bike Map", "Mapa ciclista de Washington, DC"))
                             .font(.system(size: 14, weight: .medium, design: .rounded))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.bottom, 28)
 
+                    // MARK: Google / Apple (one tap, account saved on the phone)
+                    SocialSignInButtons(appState: appState)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 16)
+
                     // MARK: Auth card
                     VStack(spacing: 0) {
                         // Tab picker
                         Picker("", selection: $tab) {
-                            Text("Sign in").tag(WelcomeTab.login)
-                            Text("Create account").tag(WelcomeTab.register)
+                            Text(L("Sign in", "Iniciar sesión")).tag(WelcomeTab.login)
+                            Text(L("Create account", "Crear cuenta")).tag(WelcomeTab.register)
                         }
                         .pickerStyle(.segmented)
                         .padding(16)
@@ -59,7 +65,7 @@ struct WelcomeView: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
                     .padding(.horizontal, 20)
 
-                    // MARK: Browse without account (Apple 5.1.1(v) compliance)
+                    // MARK: Continuar como visitante (App Store 5.1.1(v))
                     Button {
                         withAnimation(.easeInOut(duration: 0.3)) {
                             appState.guestAccess = true
@@ -67,7 +73,7 @@ struct WelcomeView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "map")
-                            Text("Continue as a guest")
+                            Text(L("Continue as guest", "Continuar como invitado"))
                         }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.blue)
@@ -77,7 +83,7 @@ struct WelcomeView: View {
                     .padding(.top, 14)
                     .padding(.horizontal, 20)
 
-                    Text("You can sign in later to add points, report thefts, or register your bikes.")
+                    Text(L("You can sign in later to add places, alert the community or register your bikes.", "Puedes iniciar sesión después para agregar lugares, avisar a la comunidad o registrar tus bicis."))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -94,7 +100,7 @@ struct WelcomeView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "wifi.slash")
                             .font(.subheadline.weight(.semibold))
-                        Text("No internet connection")
+                        Text(L("No internet connection", "Sin conexión a internet"))
                             .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(.white)
@@ -132,16 +138,16 @@ private struct WelcomeLoginForm: View {
     var body: some View {
         VStack(spacing: 14) {
             fieldGroup {
-                styledField("Email", text: $email, content: .emailAddress)
+                styledField("E-mail", text: $email, content: .emailAddress)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                 Divider().padding(.leading, 16)
                 HStack {
                     Group {
                         if showPw {
-                            TextField("Password", text: $password)
+                            TextField(L("Password", "Contraseña"), text: $password)
                         } else {
-                            SecureField("Password", text: $password)
+                            SecureField(L("Password", "Contraseña"), text: $password)
                         }
                     }
                     .textContentType(.password)
@@ -162,7 +168,7 @@ private struct WelcomeLoginForm: View {
                 forgotError = ""
                 showForgot  = true
             } label: {
-                Text("Forgot my password")
+                Text(L("Forgot my password", "Olvidé mi contraseña"))
                     .font(.caption)
                     .foregroundStyle(.blue)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -184,7 +190,7 @@ private struct WelcomeLoginForm: View {
                     if loading {
                         ProgressView().tint(.white)
                     } else {
-                        Text("Sign in").fontWeight(.semibold)
+                        Text(L("Sign in", "Iniciar sesión")).fontWeight(.semibold)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -238,12 +244,27 @@ private struct ForgotPasswordSheet: View {
                         Image(systemName: "envelope.badge.checkmark.fill")
                             .font(.system(size: 56))
                             .foregroundStyle(.green)
-                        Text("Email sent!")
+                        Text(L("Email sent!", "¡Correo enviado!"))
                             .font(.title2.weight(.bold))
-                        Text("Check your inbox at **\(email)** and follow the instructions to reset your password.")
+                        Text(L("We sent a link to **\(email)**.", "Enviamos un enlace a **\(email)**."))
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.secondary)
                             .font(.subheadline)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(L("Click the link in the email (valid for 1h).", "Haz clic en el enlace del correo (válido por 1 h)."),
+                                  systemImage: "1.circle.fill")
+                            Label(L("Enter the new password on the page that opens.", "Escribe la nueva contraseña en la página que se abra."),
+                                  systemImage: "2.circle.fill")
+                            Label(L("Come back here and sign in with the new password.", "Vuelve aquí e inicia sesión con la nueva contraseña."),
+                                  systemImage: "3.circle.fill")
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+                        Text(L("Didn't get it? Check your spam folder.", "¿No llegó? Revisa la carpeta de spam."))
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 4)
                     }
                     .padding(.horizontal, 24)
                 } else {
@@ -252,9 +273,9 @@ private struct ForgotPasswordSheet: View {
                         Image(systemName: "lock.rotation")
                             .font(.system(size: 48))
                             .foregroundStyle(.blue)
-                        Text("Reset password")
+                        Text(L("Reset password", "Restablecer contraseña"))
                             .font(.title2.weight(.bold))
-                        Text("Enter your email and we'll send a link to create a new password.")
+                        Text(L("Enter your email and we'll send you a link to create a new password.", "Escribe tu correo y te enviaremos un enlace para crear una nueva contraseña."))
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.secondary)
                             .font(.subheadline)
@@ -262,7 +283,7 @@ private struct ForgotPasswordSheet: View {
                     .padding(.horizontal, 24)
 
                     VStack(spacing: 0) {
-                        TextField("Email", text: $email)
+                        TextField("E-mail", text: $email)
                             .textContentType(.emailAddress)
                             .keyboardType(.emailAddress)
                             .textInputAutocapitalization(.never)
@@ -288,7 +309,7 @@ private struct ForgotPasswordSheet: View {
                             if loading {
                                 ProgressView().tint(.white)
                             } else {
-                                Text("Send link").fontWeight(.semibold)
+                                Text(L("Send link", "Enviar enlace")).fontWeight(.semibold)
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -307,7 +328,7 @@ private struct ForgotPasswordSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { dismiss() }
+                    Button(L("Close", "Cerrar")) { dismiss() }
                 }
             }
         }
@@ -322,7 +343,7 @@ private struct ForgotPasswordSheet: View {
             try await appState.resetPassword(email: email.lowercased().trimmingCharacters(in: .whitespaces))
             sent = true
         } catch {
-            errorMsg = String(localized: "Could not send. Check the email and try again.")
+            errorMsg = L("Couldn't send. Check the email and try again.", "No se pudo enviar. Revisa el correo e inténtalo de nuevo.")
         }
     }
 }
@@ -337,6 +358,8 @@ private struct WelcomeRegisterForm: View {
     @State private var password    = ""
     @State private var confirm     = ""
     @State private var avatar      = "bobcat"
+    @State private var photo: Data? = nil        // Optional personal photo, uploaded after signup.
+    @State private var showPhotoMenu = false
     @State private var error       = ""
     @State private var loading     = false
     @State private var showPw      = false
@@ -344,19 +367,26 @@ private struct WelcomeRegisterForm: View {
 
     var body: some View {
         VStack(spacing: 14) {
+            // Personal photo first; the avatars below are the alternative.
+            ProfilePhotoButton(photo: photo) { showPhotoMenu = true }
+                .disabled(loading)
+                .profilePhotoPicker(isPresented: $showPhotoMenu,
+                                    onRemove: photo == nil ? nil : { photo = nil }) { photo = $0 }
+                .padding(.bottom, 2)
+
             fieldGroup {
-                styledField("Username", text: $username, content: .username)
+                styledField(L("Username", "Nombre de usuario"), text: $username, content: .username)
                 Divider().padding(.leading, 16)
-                styledField("Email", text: $email, content: .emailAddress)
+                styledField("E-mail", text: $email, content: .emailAddress)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                 Divider().padding(.leading, 16)
                 HStack {
                     Group {
                         if showPw {
-                            TextField("Password (min. 6 characters)", text: $password)
+                            TextField(L("Password (min. 6 characters)", "Contraseña (mín. 6 caracteres)"), text: $password)
                         } else {
-                            SecureField("Password (min. 6 characters)", text: $password)
+                            SecureField(L("Password (min. 6 characters)", "Contraseña (mín. 6 caracteres)"), text: $password)
                         }
                     }
                     .textContentType(.newPassword)
@@ -372,9 +402,9 @@ private struct WelcomeRegisterForm: View {
                 HStack {
                     Group {
                         if showConfirm {
-                            TextField("Confirm password", text: $confirm)
+                            TextField(L("Confirm password", "Confirmar contraseña"), text: $confirm)
                         } else {
-                            SecureField("Confirm password", text: $confirm)
+                            SecureField(L("Confirm password", "Confirmar contraseña"), text: $confirm)
                         }
                     }
                     .textContentType(.newPassword)
@@ -390,7 +420,7 @@ private struct WelcomeRegisterForm: View {
 
             // Avatar picker
             VStack(alignment: .leading, spacing: 8) {
-                Text("Choose your avatar")
+                Text(photo == nil ? L("Or choose an avatar", "O elige un avatar") : L("Avatar (shown if you remove your photo)", "Avatar (aparece si quitas tu foto)"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.leading, 4)
@@ -429,7 +459,7 @@ private struct WelcomeRegisterForm: View {
                     if loading {
                         ProgressView().tint(.white)
                     } else {
-                        Text("Create account").fontWeight(.semibold)
+                        Text(L("Create account", "Crear cuenta")).fontWeight(.semibold)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -439,6 +469,8 @@ private struct WelcomeRegisterForm: View {
             }
             .disabled(username.isEmpty || email.isEmpty || password.isEmpty || confirm.isEmpty || loading)
             .opacity(username.isEmpty || email.isEmpty || password.isEmpty || confirm.isEmpty ? 0.5 : 1)
+
+            SignupTermsNote()
         }
         .padding(16)
     }
@@ -447,13 +479,18 @@ private struct WelcomeRegisterForm: View {
         error = ""; loading = true
         defer { loading = false }
         let name = username.trimmingCharacters(in: .whitespaces)
-        guard name.count >= 3 else { error = "Nome deve ter ao menos 3 caracteres."; return }
-        guard email.contains("@") && email.contains(".") else { error = String(localized: "Invalid email."); return }
-        guard password.count >= 6 else { error = String(localized: "Password must be at least 6 characters."); return }
-        guard password == confirm else { error = String(localized: "Passwords don't match."); return }
+        guard name.count >= 3 else { error = L("Username must be at least 3 characters.", "El nombre debe tener al menos 3 caracteres."); return }
+        guard email.contains("@") && email.contains(".") else { error = L("Invalid email.", "Correo no válido."); return }
+        guard password.count >= 6 else { error = L("Password must be at least 6 characters.", "La contraseña debe tener al menos 6 caracteres."); return }
+        guard password == confirm else { error = L("Passwords don't match.", "Las contraseñas no coinciden."); return }
         do {
             try await appState.register(email: email.lowercased().trimmingCharacters(in: .whitespaces),
                                          password: password, username: name, avatar: avatar)
+            if let photo, await appState.uploadAvatarPhoto(photo) == nil {
+                await MainActor.run {
+                    appState.showToast(L("Account created, but the photo wasn't uploaded. Try again in Edit profile.", "Cuenta creada, pero la foto no se subió. Inténtalo de nuevo en Editar perfil."))
+                }
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -477,4 +514,191 @@ private func styledField(_ placeholder: String, text: Binding<String>, content: 
         .textInputAutocapitalization(.never)
         .padding(.horizontal, 16)
         .frame(height: 44)
+}
+
+// MARK: - Google / Apple buttons
+
+private struct SocialSignInButtons: View {
+    @ObservedObject var appState: AppState
+    @State private var rawNonce = ""
+    @State private var busy = false
+    @State private var error = ""
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if appleSignInEnabled {
+            SignInWithAppleButton(.continue) { request in
+                rawNonce = Self.randomNonce()
+                request.requestedScopes = [.email, .fullName]
+                request.nonce = Self.sha256(rawNonce)
+            } onCompletion: { result in
+                Task { await handleApple(result) }
+            }
+            .signInWithAppleButtonStyle(.black)
+            .frame(height: 50)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .disabled(busy)
+            }
+
+            if googleSignInEnabled {
+                Button {
+                    Task { await handleGoogle() }
+                } label: {
+                    HStack(spacing: 10) {
+                        Text("G")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(Color(red: 0.26, green: 0.52, blue: 0.96))
+                        Text(L("Continue with Google", "Continuar con Google"))
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.black.opacity(0.85))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(.systemGray4)))
+                }
+                .disabled(busy)
+            }
+
+            if busy { ProgressView().padding(.top, 2) }
+
+            if !error.isEmpty {
+                Label(error, systemImage: "xmark.circle.fill")
+                    .font(.caption).foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+
+            if appleSignInEnabled || googleSignInEnabled {
+            HStack(spacing: 10) {
+                Rectangle().fill(Color(.systemGray4)).frame(height: 1)
+                Text(L("or use your email", "o usa tu correo")).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize()
+                Rectangle().fill(Color(.systemGray4)).frame(height: 1)
+            }
+            .padding(.top, 6)
+            }
+        }
+    }
+
+    private func handleApple(_ result: Result<ASAuthorization, Error>) async {
+        error = ""
+        switch result {
+        case .failure(let e):
+            if (e as? ASAuthorizationError)?.code == .canceled { return }
+            print("Apple sign-in error: \(e)")
+            error = L("Couldn't sign in with Apple. Try again.", "No se pudo iniciar sesión con Apple. Inténtalo de nuevo.")
+        case .success(let auth):
+            guard let cred = auth.credential as? ASAuthorizationAppleIDCredential,
+                  let tokenData = cred.identityToken,
+                  let idToken = String(data: tokenData, encoding: .utf8) else {
+                error = L("Apple didn't return the sign-in. Try again.", "Apple no devolvió el inicio de sesión. Inténtalo de nuevo.")
+                return
+            }
+            busy = true
+            defer { busy = false }
+            do {
+                try await appState.signInWithApple(idToken: idToken, rawNonce: rawNonce)
+            } catch {
+                print("Apple sign-in (Supabase) error: \(error)")
+                self.error = L("Couldn't sign in with Apple. Try again.", "No se pudo iniciar sesión con Apple. Inténtalo de nuevo.")
+            }
+        }
+    }
+
+    private func handleGoogle() async {
+        error = ""; busy = true
+        defer { busy = false }
+        do {
+            _ = try await appState.signInWithGoogle()
+        } catch {
+            print("Google sign-in error: \(error)")
+            self.error = L("Couldn't sign in with Google. Try again.", "No se pudo iniciar sesión con Google. Inténtalo de nuevo.")
+        }
+    }
+
+    private static func randomNonce(length: Int = 32) -> String {
+        let chars = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._")
+        var bytes = [UInt8](repeating: 0, count: length)
+        _ = SecRandomCopyBytes(kSecRandomDefault, length, &bytes)
+        return String(bytes.map { chars[Int($0) % chars.count] })
+    }
+
+    private static func sha256(_ input: String) -> String {
+        SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+// MARK: - One-time setup for Google / Apple accounts
+
+/// Shown once after the first Google/Apple sign-in: the user picks the
+/// username shown in the ranking. Saving also sets the account's city to SP.
+struct ProfileSetupView: View {
+    @ObservedObject var appState: AppState
+    @State private var username = ""
+    @State private var photo: Data? = nil
+    @State private var showPhotoMenu = false
+    @State private var error = ""
+    @State private var loading = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ProfilePhotoButton(photo: photo, size: 90) { showPhotoMenu = true }
+                .disabled(loading)
+                .profilePhotoPicker(isPresented: $showPhotoMenu,
+                                    onRemove: photo == nil ? nil : { photo = nil }) { photo = $0 }
+                .padding(.top, 32)
+            Text(L("Welcome to BikeMap DC!", "¡Bienvenido(a) a BikeMap DC!"))
+                .font(.title2.bold())
+            Text(L("Add a photo (optional) and choose the name shown on the leaderboard and your places.", "Agrega una foto (opcional) y elige el nombre que aparece en el ranking y en tus lugares."))
+                .font(.subheadline).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            fieldGroup {
+                styledField(L("Username", "Nombre de usuario"), text: $username, content: .username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+
+            if !error.isEmpty {
+                Label(error, systemImage: "xmark.circle.fill")
+                    .font(.caption).foregroundStyle(.red)
+            }
+
+            Button {
+                Task { await save() }
+            } label: {
+                Group {
+                    if loading { ProgressView().tint(.white) }
+                    else { Text(L("Continue", "Continuar")).fontWeight(.semibold) }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 50)
+                .background(Color.green, in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(.white)
+            }
+            .disabled(username.trimmingCharacters(in: .whitespaces).isEmpty || loading)
+
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .onAppear { username = appState.currentProfile?.username ?? "" }
+    }
+
+    private func save() async {
+        let name = username.trimmingCharacters(in: .whitespaces)
+        guard name.range(of: "^[A-Za-z0-9_.]{3,20}$", options: .regularExpression) != nil else {
+            error = L("Use 3 to 20 letters, numbers, _ or a period.", "Usa de 3 a 20 letras, números, _ o punto.")
+            return
+        }
+        error = ""; loading = true
+        defer { loading = false }
+        do {
+            try await appState.completeSetup(username: name)
+            if let photo, await appState.uploadAvatarPhoto(photo) == nil {
+                await MainActor.run { appState.showToast(L("The photo wasn't uploaded. Try again in Edit profile.", "La foto no se subió. Inténtalo de nuevo en Editar perfil.")) }
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
 }
